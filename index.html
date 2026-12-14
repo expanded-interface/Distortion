@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
 <title>Umbral · islas de puntos · el velo</title>
-<meta name="claude:search" content="Prueba WebXR para Meta Quest: empieza en negro con el texto encuentra las 4 esferas; un velo de gradiente líquido en blanco y negro con grano y líneas de tiempo cubre el espacio. Cada esfera flota junto a una escena (incendio, ritual alrededor del fuego, río, vacas en un campo con niebla) convertida en una isla de nube de puntos, como un escaneo en gaussian splatting; mirarla la revela una sola vez. Al ver las cuatro, todo se funde a negro y queda un agujero blanco para volver al inicio.">
+<meta name="claude:search" content="Prueba WebXR para Meta Quest: empieza en negro con el texto encuentra las 4 esferas; un velo de gradiente líquido en blanco y negro con grano y líneas de tiempo cubre el espacio. Cada esfera flota junto a una escena (incendio, ritual alrededor del fuego, río, vacas en un campo con niebla) convertida en una isla de nube de puntos; mirarla la revela una sola vez. Al ver las cuatro, todo se funde a negro y un agujero blanco aparece en lo alto, desciende sobre el usuario y lo traga en la luz para volver al inicio.">
 <link rel="icon" href="data:,">
 <style>
   html, body { margin: 0; height: 100%; background: #000; overflow: hidden; font-family: system-ui, -apple-system, sans-serif; }
@@ -13,6 +13,7 @@
   #hud b { color: #e4ece4; font-weight: 600; font-size: 13px; }
   #hud .q { color: #8fa38f; }
   body.still #hud, body.still #VRButton { display: none !important; }
+  #hud { display: none !important; }
 </style>
 <script type="importmap">
 { "imports": {
@@ -1228,14 +1229,38 @@ const WH_TOP = 3.1;
   whLight.traverse(o => { if (o.material) o.material.userData.noWarp = true; });
 }
 [whCore, halo, halo2].forEach(o => o.visible = false);
+let whSw = 0, whBoost = 1;                       // progreso del "tragarse" al usuario (solo con velo)
 function whVis(t) {
   const op = whShow;
-  whLightU.uOp.value = op * (0.92 + 0.08 * Math.sin(t * 1.3));
-  whLight.visible = op > 0.003; wh.visible = op > 0.003;
+  whLightU.uOp.value = op * (0.92 + 0.08 * Math.sin(t * 1.3)) * whBoost;
+  whLight.visible = op > 0.003; wh.visible = op > 0.003 && !whSwallowMode();
   whLight.userData.glow.material.opacity = 0.55 * op;
   return op;
 }
 whVis(0);
+function whSwallowMode() { return params.get('velo') !== '0'; }
+const whFollow = new THREE.Vector3(), whDir = new THREE.Vector3(), whAhead = new THREE.Vector3(0, 0, -1);
+// Final: el disco aparece alto sobre la cabeza, desciende, la cortina se abre hasta rodear al usuario,
+// la luz crece y lo traga en el blanco (vuelve al inicio sin tener que caminar).
+function whSwallow(dt) {
+  if (!whSwallowMode()) { whLight.position.set(0, 0, 0); whLight.scale.set(1, 1, 1); whBoost = 1; wh.visible = whShow > 0.003; return; }
+  if (whShow >= 0.999) whSw = Math.min(1, whSw + dt / 10);
+  if (STILL && window.__whsw !== undefined) whSw = window.__whsw;
+  camera.getWorldPosition(whFollow);
+  const e = smooth(0, 0.7, whSw);                                   // descenso y apertura
+  // aparece adelante y en lo alto (a la vista) y se desliza sobre la cabeza mientras baja
+  camera.getWorldDirection(whDir); whDir.y = 0; if (whDir.lengthSq() < 1e-6) whDir.set(0, 0, -1); whDir.normalize();
+  if (whSw < 0.02 && !STILL) whAhead.copy(whDir);                   // la dirección se fija al aparecer
+  const ahead = (STILL ? whDir : whAhead), far = 3.6 * (1 - e);
+  const tx = whFollow.x + ahead.x * far, tz = whFollow.z + ahead.z * far;
+  whLight.position.x += (tx - whLight.position.x) * (STILL ? 1 : Math.min(1, dt * 1.5));
+  whLight.position.z += (tz - whLight.position.z) * (STILL ? 1 : Math.min(1, dt * 1.5));
+  whLight.position.y = 3.2 * (1 - e) + 0.15;
+  const sc = 0.55 + 1.15 * e; whLight.scale.set(sc, 1, sc);
+  whBoost = 1 + 2.2 * smooth(0.55, 1, whSw);                        // la luz crece hasta tragarlo
+  wh.visible = false;                                                // sin rótulo: no hay que ir a ningún lado
+  if (whSw >= 1 && whState === 0) whTrigger();
+}
 let whState = 0, whT = 0, whArmed = true;          // 0 reposo · 1 blanqueando · 2 volviendo
 function whTrigger() { if (whState === 0 && whShow > 0.5) { whState = 1; whT = 0; } }
 function whRestart() {
@@ -1248,11 +1273,14 @@ function whRestart() {
 const whHead = new THREE.Vector3();
 function whUpdate(dt, t) {
   // aparece (al final, o siempre sin velo); se entra caminando bajo la cortina
-  const op = whVis(t);
   camera.getWorldPosition(whHead);
-  const d = Math.hypot(whHead.x - WH_POS.x, whHead.z - WH_POS.z);
-  if (d > 1.3) whArmed = true;
-  if (whArmed && op > 0.5 && d < 0.6) { whArmed = false; whTrigger(); }
+  whSwallow(dt);
+  const op = whVis(t);
+  if (!whSwallowMode()) {                       // sin velo: columna fija al centro, se entra caminando
+    const d = Math.hypot(whHead.x - WH_POS.x, whHead.z - WH_POS.z);
+    if (d > 1.3) whArmed = true;
+    if (whArmed && op > 0.5 && d < 0.6) { whArmed = false; whTrigger(); }
+  }
   fade.position.copy(whHead);
   if (whState === 1) {
     whT += dt; fadeMat.opacity = Math.min(1, whT / 0.7);
@@ -1677,7 +1705,7 @@ function veilReset() {
     VEIL.found[i] = false; VEIL.spent[i] = false; VEIL.state[i] = 0; VEIL.rev[i] = 0; VEIL.dwell[i] = 0;
     VEIL.away[i] = 0; VEIL.seen[i] = 0; VEIL.age[i] = 0; VEIL.fadeS[i] = 1; spheres[i].burst = 0;
   }
-  VEIL.all = 0; VEIL.final = 0; introStart();
+  VEIL.all = 0; VEIL.final = 0; whSw = 0; whBoost = 1; introStart();
 }
 window.addEventListener('volver-al-inicio', veilReset);
 const vF = new THREE.Vector3(), vP = new THREE.Vector3(), vT = new THREE.Vector3(), vW = new THREE.Vector3();
@@ -1728,7 +1756,7 @@ function veilUpdate(dt, t) {
   veilU.uAgit.value += ((1 + 2.2 * Math.min(1, COL.w / 0.6 + COL.v / 0.6)) - veilU.uAgit.value) * Math.min(1, dt * 2);
   veil.visible = VEIL_ON;
   whShow = VEIL_ON ? VEIL.final : 1;
-  if (STILL) whVis(t);
+  if (STILL) { whSwallow(1 / 72); whVis(t); }
   if (esfEl) esfEl.textContent = VEIL_ON ? (spent < 4 ? `Ventanas vistas: ${spent}/4` : 'Solo queda volver al inicio') : '';
 }
 const esfEl = document.getElementById('esf');
