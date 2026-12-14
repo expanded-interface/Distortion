@@ -3,8 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
-<title>Umbral · Cuatro ventanas · filtración periférica</title>
-<meta name="claude:search" content="Prueba WebXR para Meta Quest: cuatro ventanas luminosas repartidas en 360° en un espacio oscuro, cada una abre a un mundo (prado, bosque, río, duna), con un agujero blanco al centro para volver al inicio. Mientras te mueves, el espacio es una superposición de versiones: ventanas fantasma en otras posiciones, épocas y estados, con la periferia curvada y filtrada. Si te detienes a mirar, todo colapsa poco a poco en una sola ventana nítida, como una decoherencia por atención.">
+<title>Umbral · Cuatro ventanas · el velo</title>
+<meta name="claude:search" content="Prueba WebXR para Meta Quest: al entrar todo está velado por un gradiente líquido en blanco y negro con grano de película y líneas de tiempo que parpadean. Hay que encontrar cuatro esferas de luz; cada una revela una de las cuatro ventanas (prado, bosque, río, duna). Con las cuatro, la escena aparece en el 70 % central de la vista y la periferia sigue velada; luego, moverse superpone versiones del espacio y detenerse a mirar las colapsa en una sola ventana.">
 <link rel="icon" href="data:,">
 <style>
   html, body { margin: 0; height: 100%; background: #000; overflow: hidden; font-family: system-ui, -apple-system, sans-serif; }
@@ -31,7 +31,8 @@
   Quest: joystick izquierdo para avanzar · derecho para girar 30°<br>
   Distorsión + filtración periférica: botón A (Quest) o tecla F para activarlas y desactivarlas y comparar los fps<br>
   Muévete o recorre con la vista: todo ocurre a la vez. Detente a mirar algo (≈3 s): colapsa en una sola ventana<br>
-  <span id="col" class="q"></span> · <span id="fps" class="q"></span>
+  Al entrar todo está velado: busca las 4 esferas de luz y míralas (≈1,3 s) para revelar las ventanas<br>
+  <span id="esf" class="q"></span> · <span id="col" class="q"></span> · <span id="fps" class="q"></span>
 </div>
 <script type="module">
 import * as THREE from 'three';
@@ -931,7 +932,7 @@ function filtUpdate(dt = 0.016) {
       if (src.handedness === 'right' && src.gamepad && src.gamepad.buttons[4] && src.gamepad.buttons[4].pressed) pressed = true;
     if (pressed && !filtBtn) filtOn = !filtOn; filtBtn = pressed;
   }
-  const target = filtOn ? FILT.amt : 0;
+  const target = (filtOn ? FILT.amt : 0) * (typeof VEIL !== 'undefined' && VEIL_ON ? VEIL.all : 1);
   filtU.uAmt.value += (target - filtU.uAmt.value) * Math.min(1, dt * 2.5);
   filt.visible = filtU.uAmt.value > 0.002 && LEAK;
 }
@@ -1199,6 +1200,225 @@ function colApply(t) {
 const colEl = document.getElementById('col');
 
 // ==================================================================
+// EL VELO: al entrar solo se ve un gradiente líquido en blanco y negro,
+// con grano de película y líneas de tiempo que nacen, parpadean y se apagan.
+// Hay que encontrar 4 esferas: cada una revela su ventana. Con las cuatro,
+// la escena aparece, pero solo en el 70 % central de la vista; la
+// periferia sigue velada.  ?velo=0 lo desactiva.
+// ==================================================================
+const VEIL_ON = params.get('velo') !== '0';
+const VEIL = { rev: [0, 0, 0, 0], found: [false, false, false, false], all: 0, dwell: [0, 0, 0, 0], agit: 1 };
+const veilU = {
+  uNoise: filtU.uNoise, uTime: G.uTime, uHead: filtU.uHead,
+  uWin: { value: ANGLES.map(a => new THREE.Vector3(R * Math.sin(a), 1.8, -R * Math.cos(a))) },
+  uRev: { value: new THREE.Vector4() }, uAll: { value: 0 }, uVeil: { value: VEIL_ON ? 1 : 0 }, uAgit: { value: 1 }
+};
+// máscara de revelado compartida por el velo y las líneas
+const VEIL_GLSL = /* glsl */`
+uniform sampler2D uNoise; uniform float uTime; uniform vec3 uHead; uniform vec3 uWin[4];
+uniform vec4 uRev; uniform float uAll; uniform float uVeil; uniform float uAgit;
+uniform mat4 projectionMatrix;
+varying vec3 vView; varying vec3 vDir;
+float centerOval() {                      // óvalo del 70 % central de la pantalla de cada ojo
+  vec4 cp = projectionMatrix * vec4(vView, 1.0);
+  if (cp.w <= 1e-4) return 0.0;
+  float e = length((cp.xy / cp.w) / 0.70);
+  return 1.0 - smoothstep(0.82, 1.08, e);
+}
+float veilReveal(vec3 d, float oval) {
+  if (uVeil < 0.5) return 1.0;
+  float n = texture2D(uNoise, vec2(atan(d.x, -d.z) / 6.2831853 * 3.0, asin(clamp(d.y, -1.0, 1.0)) * 0.6 + uTime * 0.01)).b;
+  float r = 0.0;
+  for (int i = 0; i < 4; i++) {
+    vec3 w = normalize(uWin[i] - uHead);
+    float a = acos(clamp(dot(d, w), -1.0, 1.0)) + (n - 0.5) * 0.3;
+    r = max(r, (1.0 - smoothstep(0.32, 0.6, a)) * uRev[i]);
+  }
+  float before = r * (0.35 + 0.65 * oval);
+  float after = min(max(r, 1.0), oval);
+  return mix(before, after, uAll);
+}
+float hash12(vec2 p) { vec3 p3 = fract(vec3(p.xyx) * 0.1031); p3 += dot(p3, p3.yzx + 33.33); return fract((p3.x + p3.y) * p3.z); }
+`;
+const VEIL_VS = /* glsl */`uniform vec3 uHead; varying vec3 vView; varying vec3 vDir;
+  void main(){ vec4 w = modelMatrix * vec4(position, 1.0); vDir = w.xyz - uHead; vec4 v = viewMatrix * w; vView = v.xyz; gl_Position = projectionMatrix * v; }`;
+const veil = new THREE.Mesh(new THREE.SphereGeometry(16, 48, 24), new THREE.ShaderMaterial({
+  uniforms: veilU, side: THREE.BackSide, transparent: true, depthTest: false, depthWrite: false,
+  vertexShader: VEIL_VS,
+  fragmentShader: VEIL_GLSL + /* glsl */`
+    void main(){
+      vec3 d = normalize(vDir);
+      float oval = centerOval();
+      float rev = veilReveal(d, oval);
+      float alpha = (1.0 - rev) * (0.9 + 0.1 * (1.0 - uAll));          // tras el revelado, la periferia deja ver un poco
+      float g = hash12(gl_FragCoord.xy + fract(uTime * 37.0) * vec2(173.0, 91.0)) - 0.5;
+      if (alpha < 0.004) {                                               // centro revelado: solo un grano leve
+        if (uVeil < 0.5) discard;
+        gl_FragColor = vec4(vec3(step(0.0, g)), abs(g) * 0.09); return;
+      }
+      // gradiente líquido B/N: pocas masas grandes arrastradas por un flujo lento
+      float U = atan(d.x, -d.z) / 6.2831853, P = asin(clamp(d.y, -1.0, 1.0));
+      vec4 q = texture2D(uNoise, vec2(U + uTime * 0.004, P * 0.22 + uTime * 0.007));
+      vec4 q2 = texture2D(uNoise, vec2(U * 2.0 - uTime * 0.003, P * 0.35) + (q.xy - 0.5) * vec2(0.3, 0.5));
+      float v = texture2D(uNoise, vec2(U, P * 0.26 - uTime * 0.009) + (q2.zw - 0.5) * vec2(0.28, 0.55)).r;
+      v = clamp((v - 0.5) * 1.9 + 0.5, 0.0, 1.0); v = v * v * (3.0 - 2.0 * v);
+      vec3 col = vec3(0.02 + 0.72 * pow(v, 1.15));
+      col += g * 0.17 * (0.55 + 0.9 * sqrt(col));                          // grano de película
+      gl_FragColor = vec4(col, alpha);
+    }`
+}));
+veil.frustumCulled = false; veil.renderOrder = 9500; scene.add(veil);
+pwSkip.add(veil.material);
+filt.renderOrder = 9400;      // las filtraciones quedan bajo el velo (la periferia sigue velada)
+
+// --- líneas de tiempo (estilo de la referencia): rectas irregulares, diagonales, haces ---
+const lineMat = new THREE.ShaderMaterial({
+  uniforms: veilU, transparent: true, depthTest: false, depthWrite: false, blending: THREE.AdditiveBlending,
+  vertexShader: /* glsl */`uniform vec3 uHead; attribute float aSeed; attribute float aBase; varying vec3 vView; varying vec3 vDir; varying float vSeed; varying float vBase;
+    void main(){ vSeed = aSeed; vBase = aBase; vec4 w = modelMatrix * vec4(position, 1.0); vDir = w.xyz - uHead; vec4 v = viewMatrix * w; vView = v.xyz; gl_Position = projectionMatrix * viewMatrix * w; }`,
+  fragmentShader: VEIL_GLSL + /* glsl */`varying float vSeed; varying float vBase;
+    void main(){
+      float rev = veilReveal(normalize(vDir), centerOval());
+      // cada línea vive poco: se enciende, parpadea como una descarga y se apaga
+      float sp = (0.05 + 0.06 * fract(vSeed * 7.13)) * uAgit;
+      float ph = fract(uTime * sp + vSeed);
+      float on = smoothstep(0.0, 0.05, ph) * (1.0 - smoothstep(0.45, 0.7, ph));
+      float fl = 0.7 + 0.3 * step(0.35, fract(sin(floor(uTime * (9.0 + 14.0 * fract(vSeed * 3.7)) * uAgit) + vSeed * 91.0) * 437.58));
+      float a = vBase * on * fl * (1.0 - rev) * uVeil;
+      if (a < 0.003) discard;
+      gl_FragColor = vec4(vec3(0.82, 0.97, 1.0) * a, 1.0);
+    }`
+});
+{
+  const pos = [], seed = [], base = [];
+  const add = (a, b, s, k) => { pos.push(...a, ...b); seed.push(s, s); base.push(k, k); };
+  const r = () => rnd();
+  // verticales agrupadas alrededor, a distintas distancias
+  for (let i = 0; i < 90; i++) {
+    const az = (i < 50 ? (r() - 0.5) * 1.2 + Math.floor(r() * 4) * Math.PI / 2 : r() * Math.PI * 2);
+    const rr = 9 + r() * 14; const x = rr * Math.sin(az), z = -rr * Math.cos(az);
+    add([x, -6, z], [x, 22, z], r(), 0.18 + r() * 0.5);
+  }
+  // horizontales: tramos de anillo (cuerdas) a distintas alturas
+  for (let i = 0; i < 70; i++) {
+    const az = r() * Math.PI * 2, span = 0.3 + r() * 1.0, rr = 9 + r() * 12, y = -1 + r() * 9;
+    add([rr * Math.sin(az), y, -rr * Math.cos(az)], [rr * Math.sin(az + span), y, -rr * Math.cos(az + span)], r(), 0.15 + r() * 0.45);
+  }
+  // diagonales que fugan hacia puntos lejanos (uno detrás de cada ventana)
+  for (let i = 0; i < 70; i++) {
+    const k = Math.floor(r() * 4), a = ANGLES[k] + (r() - 0.5) * 0.3, vp = [30 * Math.sin(a), 1.6 + (r() - 0.5) * 2, -30 * Math.cos(a)];
+    const da = a + (r() - 0.5) * 1.6, rr = 6 + r() * 5;
+    add([rr * Math.sin(da), -2 + r() * 10, -rr * Math.cos(da)], vp, r(), 0.12 + r() * 0.4);
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  g.setAttribute('aSeed', new THREE.Float32BufferAttribute(seed, 1));
+  g.setAttribute('aBase', new THREE.Float32BufferAttribute(base, 1));
+  const lines = new THREE.LineSegments(g, lineMat); lines.frustumCulled = false; lines.renderOrder = 9600; scene.add(lines);
+}
+// haces: verticales intensas que laten (núcleo fino + resplandor)
+const beamMat = new THREE.ShaderMaterial({
+  uniforms: Object.assign({ uPulse: { value: 1 } }, veilU), transparent: true, depthTest: false, depthWrite: false, blending: THREE.AdditiveBlending, side: THREE.DoubleSide,
+  vertexShader: /* glsl */`uniform vec3 uHead; varying vec3 vView; varying vec3 vDir; varying vec2 vUv;
+    void main(){ vUv = uv; vec4 w = modelMatrix * vec4(position, 1.0); vDir = w.xyz - uHead; vec4 v = viewMatrix * w; vView = v.xyz; gl_Position = projectionMatrix * viewMatrix * w; }`,
+  fragmentShader: VEIL_GLSL + /* glsl */`uniform float uPulse; varying vec2 vUv;
+    void main(){
+      float rev = veilReveal(normalize(vDir), centerOval());
+      float x = abs(vUv.x - 0.5) * 2.0;
+      float core = exp(-x * x * 900.0), glow = exp(-x * x * 18.0) * 0.22;
+      float flash = 0.75 + 0.25 * sin(uTime * 0.9) + 0.6 * pow(max(0.0, sin(uTime * 0.31 + 1.3)), 40.0);
+      float a = (core + glow) * flash * uPulse * (1.0 - rev) * uVeil * smoothstep(0.0, 0.15, vUv.y) * smoothstep(1.0, 0.8, vUv.y);
+      if (a < 0.003) discard;
+      gl_FragColor = vec4(vec3(0.8, 0.97, 1.0) * a, 1.0);
+    }`
+});
+const beams = [];
+for (const [az, rr] of [[0.35, 11], [2.2, 14], [-2.4, 12]]) {
+  const b = new THREE.Mesh(new THREE.PlaneGeometry(1.6, 34, 1, 8), beamMat);
+  b.position.set(rr * Math.sin(az), 9, -rr * Math.cos(az)); b.frustumCulled = false; b.renderOrder = 9650;
+  scene.add(b); beams.push(b);
+}
+
+// --- las 4 esferas: una por ventana, desplazadas para que haya que buscarlas en 360° ---
+const SPH = [[0.45, 5.5, 2.3], [-0.5, 6.2, 1.0], [0.38, 4.8, 2.9], [-0.42, 6.6, 0.6]];
+const sphMat = new THREE.ShaderMaterial({
+  uniforms: { uGlow: { value: 1 } }, transparent: true, depthTest: false, depthWrite: false,
+  vertexShader: /* glsl */`varying vec3 vN; varying vec3 vV; void main(){ vN = normalize(normalMatrix * normal); vec4 v = modelViewMatrix * vec4(position, 1.0); vV = normalize(-v.xyz); gl_Position = projectionMatrix * v; }`,
+  fragmentShader: /* glsl */`uniform float uGlow; varying vec3 vN; varying vec3 vV;
+    void main(){ float f = pow(1.0 - max(dot(vN, vV), 0.0), 2.2); float l = 0.55 + 0.45 * max(dot(vN, normalize(vec3(-0.4, 0.7, 0.6))), 0.0);
+      gl_FragColor = vec4(vec3(0.97, 0.98, 0.96) * (l + f * 1.2) * uGlow, 1.0); }`
+});
+const spheres = SPH.map(([da, rr, y], i) => {
+  const a = ANGLES[i] + da;
+  const grp = new THREE.Group(); grp.position.set(rr * Math.sin(a), y, -rr * Math.cos(a));
+  const core = new THREE.Mesh(new THREE.SphereGeometry(0.14, 24, 16), sphMat.clone()); core.renderOrder = 11000;
+  const halo = new THREE.Sprite(new THREE.SpriteMaterial({ map: haloMat.map, blending: THREE.AdditiveBlending, depthTest: false, depthWrite: false, transparent: true }));
+  halo.scale.setScalar(0.9); halo.renderOrder = 11001;
+  const ring = new THREE.Sprite(new THREE.SpriteMaterial({ map: radialTex([[0, 'rgba(255,255,255,0)'], [0.82, 'rgba(255,255,255,0)'], [0.9, 'rgba(230,250,255,0.9)'], [0.97, 'rgba(255,255,255,0)']]),
+    blending: THREE.AdditiveBlending, depthTest: false, depthWrite: false, transparent: true, opacity: 0 }));
+  ring.renderOrder = 11002;
+  grp.add(core, halo, ring); scene.add(grp);
+  [core.material, halo.material, ring.material].forEach(m => pwSkip.add(m));
+  return { grp, core, halo, ring, burst: 0 };
+});
+function veilFind(i) {
+  if (VEIL.found[i]) return;
+  VEIL.found[i] = true; spheres[i].burst = 1e-3;
+}
+function veilReset() {
+  for (let i = 0; i < 4; i++) { VEIL.found[i] = false; VEIL.rev[i] = 0; VEIL.dwell[i] = 0; spheres[i].burst = 0; }
+  VEIL.all = 0;
+}
+window.addEventListener('volver-al-inicio', veilReset);
+const vF = new THREE.Vector3(), vP = new THREE.Vector3(), vT = new THREE.Vector3();
+function veilUpdate(dt, t) {
+  camera.getWorldDirection(vF); camera.getWorldPosition(vP);
+  for (let i = 0; i < 4; i++) {
+    const s = spheres[i];
+    vT.copy(s.grp.position).sub(vP); const dist = vT.length(); vT.normalize();
+    const ang = Math.acos(Math.min(1, vF.dot(vT)));
+    const aim = Math.max(0.12, Math.atan(0.45 / dist));            // ~7° o el tamaño de la esfera
+    if (!VEIL.found[i]) {
+      if (ang < aim || dist < 1.1) VEIL.dwell[i] += dt; else VEIL.dwell[i] = Math.max(0, VEIL.dwell[i] - dt * 2);
+      if (VEIL.dwell[i] > 1.3) veilFind(i);                        // mirarla ~1,3 s la encuentra
+    }
+    if (VEIL.found[i]) VEIL.rev[i] = Math.min(1, VEIL.rev[i] + dt / 2.5);
+    // aspecto: respira; al mirarla crece; encontrada, queda tenue
+    const d = Math.min(1, VEIL.dwell[i] / 1.3), f = VEIL.found[i] ? 1 : 0;
+    const breathe = 1 + 0.12 * Math.sin(t * 1.6 + i * 1.7);
+    s.halo.scale.setScalar((1.5 + 1.2 * d) * breathe * (1 - 0.45 * f));
+    s.core.material.uniforms.uGlow.value = (0.9 + 0.6 * d) * (1 - 0.55 * f);
+    s.ring.material.opacity = f ? Math.max(0, 1 - s.burst / 1.6) : d * 0.6;
+    s.ring.scale.setScalar(f ? 0.6 + s.burst * 2.2 : 0.55 + 0.25 * (1 - d));
+    if (f) s.burst += dt;
+    s.grp.position.y = SPH[i][2] + 0.06 * Math.sin(t * 0.7 + i);
+    s.grp.visible = VEIL_ON && VEIL.all < 0.999;
+  }
+  const n = VEIL.found.filter(Boolean).length;
+  if (n === 4) VEIL.all = Math.min(1, VEIL.all + dt / 3);
+  if (STILL && window.__veil) Object.assign(VEIL, window.__veil);
+  veilU.uRev.value.fromArray(VEIL.rev); veilU.uAll.value = VEIL.all;
+  veilU.uAgit.value += ((1 + 2.2 * Math.min(1, COL.w / 0.6 + COL.v / 0.6)) - veilU.uAgit.value) * Math.min(1, dt * 2);
+  veil.visible = VEIL_ON;
+  if (esfEl) esfEl.textContent = VEIL_ON ? (n < 4 ? `Esferas: ${n}/4` : 'Escena revelada') : '';
+}
+const esfEl = document.getElementById('esf');
+// encontrar con el gatillo apuntando o con un clic
+for (let i = 0; i < 2; i++) {
+  const ctrl = renderer.xr.getController(i);
+  ctrl.addEventListener('select', () => {
+    whRay.ray.origin.setFromMatrixPosition(ctrl.matrixWorld);
+    whRay.ray.direction.set(0, 0, -1).transformDirection(ctrl.matrixWorld);
+    spheres.forEach((s, k) => { if (whRay.ray.intersectsSphere(new THREE.Sphere(s.grp.position, 0.5))) veilFind(k); });
+  });
+}
+renderer.domElement.addEventListener('pointerup', e => {
+  const m = new THREE.Vector2(e.clientX / innerWidth * 2 - 1, -e.clientY / innerHeight * 2 + 1);
+  whRay.setFromCamera(m, camera);
+  spheres.forEach((s, k) => { if (whRay.ray.intersectsSphere(new THREE.Sphere(s.grp.position, 0.5))) veilFind(k); });
+});
+
+// ==================================================================
 // Sonido: cada ventana emite su propio ambiente filtrado
 // ==================================================================
 let audioStarted = false;
@@ -1287,6 +1507,7 @@ function updateCam() {
   if (typeof filtUpdate === 'function') filtUpdate(STILL ? 1 : 1 / 72);
   if (typeof pwUpdate === 'function') pwUpdate(1 / 72);
   if (STILL && typeof colUpdate === 'function') colUpdate(1 / 72, G.uTime.value);
+  if (STILL && typeof veilUpdate === 'function') veilUpdate(1 / 72, G.uTime.value);
 }
 
 // Regulador de rendimiento en el visor
@@ -1309,7 +1530,7 @@ function frame() {
   const dt = Math.min(clock.getDelta(), 0.1);
   G.uTime.value = clock.elapsedTime;
   G.uGrow.value = Math.min(1, (clock.elapsedTime - growStart) / 9);
-  locomotion(dt); whUpdate(dt, clock.elapsedTime); updateCam(); colUpdate(dt, clock.elapsedTime); governor(dt);
+  locomotion(dt); whUpdate(dt, clock.elapsedTime); updateCam(); colUpdate(dt, clock.elapsedTime); veilUpdate(dt, clock.elapsedTime); governor(dt);
   renderer.render(scene, camera);
   frames++; acc += dt;
   if (acc > 0.5) { fpsEl.textContent = `${Math.round(frames / acc)} fps`; frames = 0; acc = 0; }
