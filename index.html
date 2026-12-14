@@ -1,0 +1,1240 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
+<title>Umbral · Cuatro ventanas · filtración periférica</title>
+<meta name="claude:search" content="Prueba WebXR para Meta Quest: cuatro ventanas luminosas repartidas en círculo, en 360°, dentro de un espacio oscuro; cada una abre a un mundo (prado, bosque, río, duna). Al centro flota un agujero blanco con el rótulo volver al inicio. Lo que miras queda nítido; en la visión periférica la escena se curva, gira y fluye como una lente líquida, y se filtran fragmentos de los otros mundos.">
+<link rel="icon" href="data:,">
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; font-family: system-ui, -apple-system, sans-serif; }
+  canvas { display: block; touch-action: none; }
+  #hud { position: fixed; top: 14px; left: 16px; color: #b9c4b9; font-size: 12px; line-height: 1.55; pointer-events: none; text-shadow: 0 1px 2px #000; max-width: 380px; }
+  #hud b { color: #e4ece4; font-weight: 600; font-size: 13px; }
+  #hud .q { color: #8fa38f; }
+  body.still #hud, body.still #VRButton { display: none !important; }
+</style>
+<script type="importmap">
+{ "imports": {
+  "three": "https://cdn.jsdelivr.net/npm/three@0.180.0/build/three.module.js",
+  "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.180.0/examples/jsm/"
+} }
+</script>
+</head>
+<body>
+<div id="hud">
+  <b>Umbral · Cuatro ventanas · filtración periférica (prueba)</b><br>
+  Cuatro ventanas en 360° · al centro, un agujero blanco: entra en él, apúntalo con el gatillo o haz clic para volver al inicio<br>
+  Marea verde · Bosque de umbral · Río (vídeo 2,5D) · Duna que cae<br>
+  <span id="tier" class="q"></span><br>
+  Escritorio: arrastra para mirar · WASD o flechas para moverte<br>
+  Quest: joystick izquierdo para avanzar · derecho para girar 30°<br>
+  Distorsión + filtración periférica: botón A (Quest) o tecla F para activarlas y desactivarlas y comparar los fps<br>
+  <span id="fps" class="q"></span>
+</div>
+<script type="module">
+import * as THREE from 'three';
+import { VRButton } from 'three/addons/webxr/VRButton.js';
+import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
+
+// ==================================================================
+// Calidad: Quest 2 → "low", Quest 3 y escritorio → "high" (?q= fuerza)
+// ==================================================================
+const params = new URLSearchParams(location.search);
+const ua = navigator.userAgent;
+const isQuest2 = /Quest 2/i.test(ua);
+const isQuest = /OculusBrowser|Quest/i.test(ua);
+const tierName = params.get('q') || (isQuest2 ? 'low' : 'high');
+const K = tierName === 'low' ? 0.55 : 1;           // factor de densidad
+const FB = tierName === 'low' ? 0.85 : 1.0;
+const FOV = tierName === 'low' ? 1.0 : 0.5;
+const STILL = params.has('still');
+if (STILL) document.body.classList.add('still');
+
+// Medidas comunes de las aperturas y del círculo
+const HW = 1.1, H = 3.6, BACK = -0.3;   // BACK = cara trasera del marco: ahí empieza cada interior
+const R = 8;                             // radio del círculo
+const ANGLES = [-90, 0, 90, 180].map(a => a * Math.PI / 180);   // repartidas en 360°
+
+// ==================================================================
+// Renderer (stencil activado: cada apertura marca su propio valor)
+// ==================================================================
+const renderer = new THREE.WebGLRenderer({ antialias: params.get('aa') !== '0', stencil: true, powerPreference: 'high-performance', preserveDrawingBuffer: STILL });
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, isQuest ? 1 : 1.5));
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.setClearColor(0x000000, 1);
+renderer.xr.enabled = true;
+renderer.xr.setFramebufferScaleFactor(FB);
+renderer.xr.setFoveation(FOV);
+document.body.appendChild(renderer.domElement);
+document.body.appendChild(VRButton.createButton(renderer));
+
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(70, window.innerWidth / window.innerHeight, 0.05, 260);
+const rig = new THREE.Group();
+rig.add(camera); scene.add(rig);
+camera.position.set(0, 1.6, 0);
+
+const G = { uTime: { value: 0 }, uGrow: { value: 0 } };
+
+// ==================================================================
+// GLSL compartido: luz del portal y niebla dual
+// ==================================================================
+const COMMON = /* glsl */`
+uniform float uTime; uniform float uGrow; uniform float uHW; uniform float uH;
+uniform vec3 uCamLocal; uniform vec3 uInFog; uniform float uInFogDens;
+uniform vec3 uOutFog; uniform float uOutFogDens; uniform vec3 uLight; uniform vec3 uInLight;
+uniform vec4 uSun; uniform vec3 uSunCol;
+
+float portalLight(vec3 p) {
+  vec3 q = vec3(clamp(p.x, -uHW, uHW), clamp(p.y, 0.0, uH), 0.0);
+  vec3 v = p - q;
+  float d = length(v) + 0.05;
+  float facing = clamp(p.z / d, 0.0, 1.0);
+  return pow(facing, 0.7) / (1.0 + 0.28 * d * d);
+}
+vec3 toPortal(vec3 p) {
+  vec3 q = vec3(clamp(p.x, -uHW, uHW), clamp(p.y, 0.0, uH), 0.0);
+  return normalize(q - p + vec3(0.0, 0.0, 1e-3));
+}
+vec3 dualFog(vec3 col, vec3 local, vec3 wpos) {
+  float d = distance(cameraPosition, wpos);
+  float fr = 0.0;
+  if (local.z < 0.0 && uCamLocal.z > 0.0) fr = clamp(-local.z / max(uCamLocal.z - local.z, 1e-3), 0.0, 1.0);
+  float dIn = d * fr, dOut = d - dIn;
+  col = mix(col, uInFog, 1.0 - exp(-pow(uInFogDens * dIn, 2.0)));
+  return mix(col, uOutFog, 1.0 - exp(-pow(uOutFogDens * dOut, 2.0)));
+}
+`;
+const V3 = (a) => new THREE.Vector3(...a), C3 = (a) => new THREE.Color(...a);
+
+function mat(U, opts, extra = {}) {
+  return new THREE.ShaderMaterial(Object.assign({}, opts, {
+    uniforms: Object.assign({}, U, extra),
+    vertexShader: COMMON + opts.vertexShader,
+    fragmentShader: COMMON + opts.fragmentShader
+  }));
+}
+// El contenido interior solo se dibuja donde su apertura marcó el stencil
+function stencilize(m, ref) {
+  m.stencilWrite = true; m.stencilRef = ref; m.stencilFunc = THREE.EqualStencilFunc;
+  m.stencilFail = m.stencilZFail = m.stencilZPass = THREE.KeepStencilOp;
+  return m;
+}
+function setBounds(g, pts, margin) {
+  const box = new THREE.Box3().setFromPoints(pts.length ? pts : [new THREE.Vector3()]);
+  const s = new THREE.Sphere(); box.getBoundingSphere(s); s.radius += margin;
+  g.boundingSphere = s;
+}
+
+// Ruido y utilidades deterministas
+let seed = 7;
+const rnd = () => { seed = (seed * 16807) % 2147483647; return (seed - 1) / 2147483646; };
+const n2 = (x, z) => Math.sin(x * 1.7 + z * 0.9) * 0.5 + Math.sin(x * 0.63 - z * 1.31 + 1.3) * 0.35 + Math.sin(x * 2.9 + z * 2.3) * 0.15;
+const smooth = (a, b, x) => { const t = Math.min(1, Math.max(0, (x - a) / (b - a))); return t * t * (3 - 2 * t); };
+
+// ==================================================================
+// Shaders reutilizables
+// ==================================================================
+const VS_BASIC = `varying vec3 vLocal; varying vec3 vWorld; varying vec3 vN;
+  void main(){ vLocal = position; vN = normal; vec4 w = modelMatrix * vec4(position,1.0); vWorld = w.xyz; gl_Position = projectionMatrix * viewMatrix * w; }`;
+
+// Suelo genérico (relieve interior, arena exterior): luz interior o luz del portal
+const groundOpts = {
+  vertexShader: VS_BASIC,
+  fragmentShader: `varying vec3 vLocal; varying vec3 vWorld; varying vec3 vN;
+    uniform vec3 uLow; uniform vec3 uHigh; uniform float uHScale; uniform vec3 uSunL;
+    void main(){
+      vec3 n = normalize(vN);
+      float v = 0.5 + 0.5 * sin(vLocal.x * 1.3 + sin(vLocal.z * 0.9) * 2.0);
+      vec3 c = mix(uLow, uHigh, clamp(vLocal.y * uHScale + 0.35 + v * 0.12, 0.0, 1.0));
+      float inside = smoothstep(0.1, -0.6, vLocal.z);
+      vec3 cIn = c * (0.42 + 0.75 * max(dot(n, normalize(uSunL)), 0.0)) * uInLight;
+      vec3 cOut = c * (0.01 + 1.9 * portalLight(vLocal + vec3(0.0, 0.15, 0.0)) * (0.35 + 0.65 * max(dot(n, toPortal(vLocal)), 0.0))) * uLight;
+      gl_FragColor = vec4(dualFog(mix(cOut, cIn, inside), vLocal, vWorld), 1.0);
+    }`
+};
+
+// Hierba / juncos / helechos instanciados
+const grassOpts = {
+  side: THREE.DoubleSide,
+  vertexShader: `
+    attribute vec4 iA; attribute vec4 iB;
+    uniform float uBendK;
+    varying float vT; varying vec3 vLocal; varying vec3 vWorld; varying vec2 vVar;
+    void main(){
+      float t = clamp(position.y, 0.0, 1.0);
+      float c = cos(iA.w), s = sin(iA.w);
+      vec3 p = vec3(position.x * c - position.z * s, position.y, position.x * s + position.z * c);
+      vec3 base = iA.xyz;
+      float h = iB.x;
+      if (base.z > -0.3) h *= smoothstep(0.0, 1.0, uGrow * 8.0 - base.z);
+      p.xz *= iB.y; p.y *= h;
+      vec2 dir = normalize(vec2(base.x * 0.25, 1.0));
+      float w1 = sin(uTime * 1.1 + base.x * 0.6 + base.z * 0.45);
+      float w2 = sin(uTime * 2.3 + base.x * 1.7 - base.z * 1.1 + iB.z * 6.0);
+      float gust = 0.5 + 0.5 * sin(uTime * 0.35 + base.z * 0.25);
+      float bend = uBendK * (1.0 + 0.6 * w1 * gust + 0.2 * w2) * t * t * h;
+      p.xz += dir * bend + vec2(dir.y, -dir.x) * 0.2 * uBendK * w2 * t * h;
+      p.y -= bend * 0.45 * t;
+      vec3 local = base + p;
+      vec4 w = modelMatrix * vec4(local, 1.0);
+      vLocal = local; vWorld = w.xyz; vT = t; vVar = iB.zw;
+      gl_Position = projectionMatrix * viewMatrix * w;
+    }`,
+  fragmentShader: `
+    varying float vT; varying vec3 vLocal; varying vec3 vWorld; varying vec2 vVar;
+    uniform vec3 uRoot; uniform vec3 uTip; uniform vec3 uTip2; uniform float uFlowers;
+    void main(){
+      vec3 col = mix(uRoot, mix(uTip, uTip2, vVar.x), pow(vT, 0.7));
+      if (uFlowers > 0.5 && vVar.x > 0.9 && vT > 0.82) col = vec3(0.92, 0.9, 0.8);
+      float inside = smoothstep(0.1, -0.8, vLocal.z);
+      vec3 colIn = col * (0.45 + 0.55 * vT) * uInLight;
+      float lout = 0.01 + 1.9 * portalLight(vLocal + vec3(0.0, 0.3, 0.0)) * (0.3 + 0.7 * vT);
+      float sat = mix(0.2, 0.85, clamp(vVar.y * 1.2, 0.0, 1.0));
+      vec3 grey = vec3(dot(col, vec3(0.3, 0.59, 0.11)));
+      vec3 colOut = mix(grey, col, sat) * lout * uLight;
+      gl_FragColor = vec4(dualFog(mix(colOut, colIn, inside), vLocal, vWorld), 1.0);
+    }`
+};
+
+// Objetos con color por vértice (árboles, piedras), instanciados
+const propOpts = {
+  vertexColors: true,
+  vertexShader: `
+    attribute vec4 iA; attribute vec4 iB;
+    varying vec3 vLocal; varying vec3 vWorld; varying vec3 vN; varying vec3 vCol;
+    void main(){
+      float c = cos(iA.w), s = sin(iA.w);
+      vec3 p = position * vec3(iB.x, iB.x * iB.y, iB.x);
+      p.x += sin(uTime * 0.6 + iA.x * 2.0) * 0.012 * position.y * iB.x;
+      p = vec3(p.x * c - p.z * s, p.y, p.x * s + p.z * c);
+      vN = vec3(normal.x * c - normal.z * s, normal.y, normal.x * s + normal.z * c);
+      vec3 local = iA.xyz + p;
+      vec4 w = modelMatrix * vec4(local, 1.0);
+      vLocal = local; vWorld = w.xyz; vCol = color * (0.85 + 0.3 * iB.z);
+      gl_Position = projectionMatrix * viewMatrix * w;
+    }`,
+  fragmentShader: `
+    varying vec3 vLocal; varying vec3 vWorld; varying vec3 vN; varying vec3 vCol;
+    uniform float uClipZ;
+    void main(){
+      if (vLocal.z < uClipZ) discard;
+      vec3 n = normalize(vN);
+      float inside = smoothstep(0.1, -0.8, vLocal.z);
+      vec3 cIn = vCol * (0.3 + 0.7 * (0.5 + 0.5 * n.y)) * uInLight;
+      vec3 cOut = vCol * (0.012 + 1.8 * portalLight(vLocal) * (0.35 + 0.65 * max(dot(n, toPortal(vLocal)), 0.0))) * uLight;
+      gl_FragColor = vec4(dualFog(mix(cOut, cIn, inside), vLocal, vWorld), 1.0);
+    }`
+};
+
+// Agua: interior (cielo de niebla) y lámina exterior que refleja la apertura
+const waterOpts = {
+  transparent: true, depthWrite: false,
+  vertexShader: VS_BASIC,
+  fragmentShader: `varying vec3 vLocal; varying vec3 vWorld; varying vec3 vN;
+    uniform float uSheet; uniform vec3 uDeep;
+    float tongue(vec3 p){
+      float w = 1.3 + max(p.z, 0.0) * 0.2 + 0.25 * sin(p.z * 1.3 + 0.5);
+      float edge = 1.0 - smoothstep(w * 0.7, w, abs(p.x));
+      float along = 1.0 - smoothstep(3.4, 5.4, p.z + 0.6 * sin(p.x * 1.7));
+      return edge * along;
+    }
+    void main(){
+      vec3 p = vLocal;
+      float rip = sin(p.z * 9.0 + uTime * 1.4) * 0.5 + sin(p.x * 7.0 - p.z * 3.0 - uTime * 1.1) * 0.5;
+      vec3 vd = normalize(vWorld - cameraPosition);
+      float fres = 0.08 + 0.92 * pow(1.0 - abs(vd.y), 5.0);
+      vec3 col; float a = 1.0;
+      if (uSheet > 0.5) {
+        a = tongue(p);
+        vec3 M = vec3(uCamLocal.x, -uCamLocal.y, uCamLocal.z);
+        vec3 d = p - M;
+        vec3 refl = uLight * portalLight(vec3(p.x, 0.05, p.z)) * 0.25;
+        if (d.z < -1e-3) {
+          vec3 q = M + d * (-M.z / d.z);
+          q.x += 0.035 * rip; q.y += 0.05 * rip;
+          float inHole = step(abs(q.x), uHW) * step(0.0, q.y) * step(q.y, uH);
+          refl = mix(refl, uInFog * (0.75 + 0.2 * (1.0 - q.y / uH)), inHole);
+        }
+        col = mix(uDeep, refl, clamp(fres * 1.6, 0.0, 1.0));
+      } else {
+        vec3 deep = uDeep;
+        col = mix(deep, uInFog * (0.92 + 0.04 * rip), fres);
+      }
+      gl_FragColor = vec4(dualFog(col, vLocal, vWorld), a);
+    }`
+};
+
+// Tarjetas de niebla / polvo (billboards instanciados)
+const fogOpts = {
+  transparent: true, depthWrite: false,
+  vertexShader: `
+    attribute vec4 iC; attribute vec4 iD;
+    uniform vec2 uFlowRange; uniform float uSpread;
+    varying vec2 vUv; varying vec3 vLocal; varying vec3 vWorld; varying float vA;
+    void main(){
+      vec3 c = iC.xyz; float life = 1.0;
+      if (iD.z > 0.5) {
+        float u = fract(iD.x + uTime * iD.y);
+        c.z = mix(uFlowRange.x, uFlowRange.y, u);
+        c.x *= 1.0 + max(c.z, 0.0) * uSpread;
+        c.y += 0.12 * sin(u * 6.283);
+        life = smoothstep(0.0, 0.15, u) * (1.0 - smoothstep(0.55, 1.0, u)) * uGrow;
+      } else {
+        c.x += sin(uTime * 0.05 + iD.x * 6.283) * 1.5;
+      }
+      vec4 w = modelMatrix * vec4(c, 1.0);
+      vec4 mv = viewMatrix * w;
+      mv.xy += position.xy * iC.w;
+      vUv = uv; vLocal = c; vWorld = w.xyz; vA = iD.w * life;
+      gl_Position = projectionMatrix * mv;
+    }`,
+  fragmentShader: `
+    varying vec2 vUv; varying vec3 vLocal; varying vec3 vWorld; varying float vA;
+    void main(){
+      vec2 q = vUv - 0.5;
+      float r = length(q) * 2.0;
+      float a = pow(max(1.0 - r, 0.0), 2.0);
+      a *= 0.75 + 0.25 * sin(q.x * 9.0 + uTime * 0.4 + vA * 20.0) * sin(q.y * 7.0 - uTime * 0.3);
+      float inside = smoothstep(0.1, -0.8, vLocal.z);
+      vec3 col = mix(uLight * (0.05 + 2.4 * portalLight(vLocal)), uInFog * 1.02, inside);
+      gl_FragColor = vec4(dualFog(col, vLocal, vWorld), a * vA);
+    }`
+};
+
+// ==================================================================
+// Geometrías base
+// ==================================================================
+function tuft(blades, seg, width, lean) {
+  const pos = [], idx = [];
+  for (let b = 0; b < blades; b++) {
+    const ang = b * (6.283 / blades) + b * 0.37;
+    const sx = Math.cos(ang), sz = Math.sin(ang);
+    const ox = Math.cos(ang + 1.57) * 0.035, oz = Math.sin(ang + 1.57) * 0.035;
+    const start = pos.length / 3;
+    for (let s = 0; s <= seg; s++) {
+      const t = s / seg, w = width * (1 - t * 0.85), l = t * t * lean;
+      pos.push(ox - sx * w + ox * l, t, oz - sz * w + oz * l, ox + sx * w + ox * l, t, oz + sz * w + oz * l);
+    }
+    for (let s = 0; s < seg; s++) { const a = start + s * 2; idx.push(a, a + 1, a + 2, a + 1, a + 3, a + 2); }
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3)); g.setIndex(idx);
+  return g;
+}
+function fern() {
+  const pos = [], idx = [], fronds = 6, seg = 5;
+  for (let f = 0; f < fronds; f++) {
+    const ang = f * 6.283 / fronds + f * 0.4;
+    const dx = Math.cos(ang), dz = Math.sin(ang), px = -dz, pz = dx;
+    const start = pos.length / 3;
+    for (let s = 0; s <= seg; s++) {
+      const t = s / seg, r = t * 0.55, y = Math.sin(t * Math.PI * 0.75) * 0.5, w = 0.075 * Math.sin(t * Math.PI) + 0.008;
+      pos.push(dx * r - px * w, y, dz * r - pz * w, dx * r + px * w, y, dz * r + pz * w);
+    }
+    for (let s = 0; s < seg; s++) { const a = start + s * 2; idx.push(a, a + 1, a + 2, a + 1, a + 3, a + 2); }
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3)); g.setIndex(idx);
+  return g;
+}
+function colored(g, c) {
+  g = g.index ? g.toNonIndexed() : g;
+  const n = g.attributes.position.count, a = new Float32Array(n * 3);
+  for (let i = 0; i < n; i++) a.set(c, i * 3);
+  g.setAttribute('color', new THREE.BufferAttribute(a, 3));
+  g.deleteAttribute('uv');
+  return g;
+}
+function conifer() {
+  const parts = [colored(new THREE.CylinderGeometry(0.018, 0.03, 0.4, 6).translate(0, 0.2, 0), [0.09, 0.06, 0.04])];
+  [[0.24, 0.16], [0.2, 0.34], [0.15, 0.52], [0.1, 0.68], [0.055, 0.82]].forEach(([r, y], i) => {
+    const cg = new THREE.ConeGeometry(r, 0.3, 16, 2), p = cg.attributes.position;
+    for (let k = 0; k < p.count; k++) {           // borde dentado: ramas, no un cono liso
+      const x = p.getX(k), z = p.getZ(k), yy = p.getY(k);
+      if (yy < 0.1) { const a = Math.atan2(z, x), f = 0.62 + 0.38 * Math.abs(Math.cos(a * 4.5 + i)); p.setX(k, x * f); p.setZ(k, z * f); p.setY(k, yy - (1 - f) * 0.06); }
+    }
+    parts.push(colored(cg.translate(0, y + 0.15, 0), [0.05 + i * 0.01, 0.10 + i * 0.012, 0.05]));
+  });
+  const g = mergeGeometries(parts); g.computeVertexNormals(); return g;
+}
+function stone() {
+  const g = new THREE.IcosahedronGeometry(0.5, 1); const p = g.attributes.position;
+  for (let i = 0; i < p.count; i++) {
+    const x = p.getX(i), y = p.getY(i), z = p.getZ(i);
+    const k = 1 + 0.18 * Math.sin(x * 7.1 + y * 3.3) * Math.cos(z * 5.7 - y * 2.1);
+    p.setXYZ(i, x * k, Math.max(y * k * 0.55, -0.05), z * k);
+  }
+  g.computeVertexNormals();
+  return colored(g, [0.42, 0.42, 0.4]);
+}
+const GEO = { tuft: tuft(3, 3, 0.024, 0.12), reed: tuft(4, 4, 0.012, 0.03), fern: fern(), tree: conifer(), stone: stone() };
+
+// ==================================================================
+// Constructor de una ventana
+// ==================================================================
+const portals = [], grassMeshes = [];
+function buildPortal(cfg, index) {
+  const ref = index + 1, a = ANGLES[index];
+  const P = new THREE.Group();
+  P.position.set(R * Math.sin(a), 0, -R * Math.cos(a));
+  P.rotation.y = -a;
+  scene.add(P); P.updateMatrixWorld(true);
+  const U = Object.assign({}, G, {
+    uHW: { value: HW }, uH: { value: H },
+    uCamLocal: { value: new THREE.Vector3() },
+    uInFog: { value: C3(cfg.inFog) }, uInFogDens: { value: cfg.inDens },
+    uOutFog: { value: new THREE.Color(0, 0, 0) }, uOutFogDens: { value: 0.055 },
+    uLight: { value: C3(cfg.light) }, uInLight: { value: C3(cfg.inLight) },
+    uSun: { value: new THREE.Vector4(...cfg.sun) }, uSunCol: { value: C3(cfg.sunCol || cfg.light) }
+  });
+  const interior = new THREE.Group(), exterior = new THREE.Group();
+  P.add(interior, exterior);
+  const ctx = { P, U, ref, interior, exterior, cfg };
+
+  ctx.inside = (mesh, order = 200) => { stencilize(mesh.material, ref); mesh.renderOrder = order; interior.add(mesh); return mesh; };
+
+  ctx.ground = (w, d, z0, segW, segD, hfn, low, high, hScale, inside = true) => {
+    const g = new THREE.PlaneGeometry(w, d, segW, segD); g.rotateX(-Math.PI / 2); g.translate(0, 0, z0 - d / 2);
+    const p = g.attributes.position;
+    for (let i = 0; i < p.count; i++) p.setY(i, hfn(p.getX(i), p.getZ(i)));
+    g.computeVertexNormals();
+    const m = new THREE.Mesh(g, mat(U, groundOpts, { uLow: { value: C3(low) }, uHigh: { value: C3(high) }, uHScale: { value: hScale }, uSunL: { value: V3(cfg.sun).normalize() } }));
+    return inside ? ctx.inside(m) : (exterior.add(m), m);
+  };
+
+  ctx.grass = (geo, items, look, inside) => {
+    const n = items.length;
+    const A = new Float32Array(n * 4), B = new Float32Array(n * 4), pts = [];
+    items.forEach((it, i) => { A.set(it.a, i * 4); B.set(it.b, i * 4); pts.push(new THREE.Vector3(it.a[0], it.a[1], it.a[2])); });
+    const g = new THREE.InstancedBufferGeometry();
+    g.index = geo.index; g.setAttribute('position', geo.getAttribute('position'));
+    g.setAttribute('iA', new THREE.InstancedBufferAttribute(A, 4));
+    g.setAttribute('iB', new THREE.InstancedBufferAttribute(B, 4));
+    g.instanceCount = n; g.userData.max = n;
+    setBounds(g, pts, 2);
+    const m = new THREE.Mesh(g, mat(U, grassOpts, {
+      uRoot: { value: C3(look.root) }, uTip: { value: C3(look.tip) }, uTip2: { value: C3(look.tip2) },
+      uBendK: { value: look.bend }, uFlowers: { value: look.flowers ? 1 : 0 } }));
+    grassMeshes.push(m);
+    return inside ? ctx.inside(m) : (exterior.add(m), m);
+  };
+
+  ctx.props = (geo, items, inside, clipZ = -1e4) => {
+    const n = items.length, A = new Float32Array(n * 4), B = new Float32Array(n * 4), pts = [];
+    items.forEach((it, i) => { A.set(it.a, i * 4); B.set(it.b, i * 4); pts.push(new THREE.Vector3(it.a[0], it.a[1], it.a[2])); });
+    const g = new THREE.InstancedBufferGeometry();
+    g.index = geo.index;
+    for (const k of ['position', 'normal', 'color']) g.setAttribute(k, geo.getAttribute(k));
+    g.setAttribute('iA', new THREE.InstancedBufferAttribute(A, 4));
+    g.setAttribute('iB', new THREE.InstancedBufferAttribute(B, 4));
+    g.instanceCount = n;
+    setBounds(g, pts, 12);
+    const m = new THREE.Mesh(g, mat(U, propOpts, { uClipZ: { value: clipZ } }));
+    return inside ? ctx.inside(m) : (exterior.add(m), m);
+  };
+
+  ctx.fog = (n, make, inside, flowRange = [-0.2, 5.0], spread = 0.35) => {
+    const base = new THREE.PlaneGeometry(1, 1), g = new THREE.InstancedBufferGeometry();
+    g.index = base.index; g.setAttribute('position', base.getAttribute('position')); g.setAttribute('uv', base.getAttribute('uv'));
+    const Cc = new Float32Array(n * 4), D = new Float32Array(n * 4), pts = [];
+    for (let i = 0; i < n; i++) { const [c, d] = make(i); Cc.set(c, i * 4); D.set(d, i * 4); pts.push(new THREE.Vector3(c[0], c[1], c[2])); }
+    g.setAttribute('iC', new THREE.InstancedBufferAttribute(Cc, 4)); g.setAttribute('iD', new THREE.InstancedBufferAttribute(D, 4));
+    g.instanceCount = n; setBounds(g, pts, 10);
+    const m = new THREE.Mesh(g, mat(U, fogOpts, { uFlowRange: { value: new THREE.Vector2(...flowRange) }, uSpread: { value: spread } }));
+    if (inside) return ctx.inside(m, 300);
+    m.renderOrder = 20; exterior.add(m); return m;
+  };
+
+  ctx.motes = (n, place, vs, bright) => {
+    const Pp = new Float32Array(n * 3), S = new Float32Array(n), pts = [];
+    for (let i = 0; i < n; i++) { const v = place(i); Pp.set(v, i * 3); S[i] = rnd(); pts.push(new THREE.Vector3(...v)); }
+    const g = new THREE.BufferGeometry();
+    g.setAttribute('position', new THREE.BufferAttribute(Pp, 3)); g.setAttribute('aS', new THREE.BufferAttribute(S, 1));
+    setBounds(g, pts, 3);
+    const m = new THREE.Points(g, mat(U, {
+      transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
+      vertexShader: `attribute float aS; varying float vB; uniform float uBright;
+        void main(){ vec3 p = position; ${vs}
+          vB = uBright * portalLight(p) * uGrow;
+          vec4 mv = modelViewMatrix * vec4(p, 1.0);
+          gl_PointSize = clamp(16.0 / -mv.z, 1.0, 5.0);
+          gl_Position = projectionMatrix * mv; }`,
+      fragmentShader: `varying float vB;
+        void main(){ float r = length(gl_PointCoord - 0.5) * 2.0; gl_FragColor = vec4(uLight * vB, 1.0) * (1.0 - r) * step(r, 1.0); }`
+    }, { uBright: { value: bright } }));
+    m.renderOrder = 30; exterior.add(m); return m;
+  };
+
+  // --- Apertura: marca el stencil con el número de esta ventana ---
+  const hole = new THREE.Mesh(new THREE.PlaneGeometry(2 * HW, H, 10, 16), new THREE.MeshBasicMaterial({
+    colorWrite: false, depthWrite: false,
+    stencilWrite: true, stencilRef: ref, stencilFunc: THREE.AlwaysStencilFunc, stencilZPass: THREE.ReplaceStencilOp
+  }));
+  hole.position.set(0, H / 2, BACK); hole.renderOrder = 100;
+  P.add(hole);
+
+  // --- Marco (monolito) ---
+  const FW = 0.16, D = 0.32, ZC = -0.14;
+  const black = new THREE.MeshBasicMaterial({ color: 0x030303 });
+  const l = new THREE.Mesh(new THREE.BoxGeometry(FW, H + FW, D, 1, 16, 1), black); l.position.set(-HW - FW / 2, (H + FW) / 2, ZC);
+  const r = l.clone(); r.position.x = HW + FW / 2;
+  const t = new THREE.Mesh(new THREE.BoxGeometry(2 * HW + 2 * FW, FW, D, 10, 1, 1), black); t.position.set(0, H + FW / 2, ZC);
+  const bp = new THREE.Mesh(new THREE.PlaneGeometry(2 * HW, H, 10, 16), black); bp.rotation.y = Math.PI; bp.position.set(0, H / 2, BACK - 0.01);
+  P.add(l, r, t, bp);
+  const inv = new THREE.Matrix4().copy(P.matrixWorld).invert();
+  const glow = mat(U, {
+    side: THREE.DoubleSide,
+    vertexShader: `uniform mat4 uPInv; varying vec3 vLocal;
+      void main(){ vec4 w = modelMatrix * vec4(position,1.0); vLocal = (uPInv * w).xyz; gl_Position = projectionMatrix * viewMatrix * w; }`,
+    fragmentShader: `varying vec3 vLocal;
+      void main(){ float k = smoothstep(0.02, -0.3, vLocal.z); gl_FragColor = vec4(mix(uLight, uInFog, k) * (0.03 + 0.38 * k), 1.0); }`
+  }, { uPInv: { value: inv } });
+  const jl = new THREE.Mesh(new THREE.PlaneGeometry(0.3, H, 1, 16), glow); jl.rotation.y = Math.PI / 2; jl.position.set(-HW + 0.002, H / 2, -0.15);
+  const jr = new THREE.Mesh(new THREE.PlaneGeometry(0.3, H, 1, 16), glow); jr.rotation.y = -Math.PI / 2; jr.position.set(HW - 0.002, H / 2, -0.15);
+  const jt = new THREE.Mesh(new THREE.PlaneGeometry(2 * HW, 0.3, 10, 1), glow); jt.rotation.x = Math.PI / 2; jt.position.set(0, H - 0.002, -0.15);
+  const trimMat = new THREE.MeshBasicMaterial({ color: new THREE.Color(...cfg.light).multiplyScalar(0.62) });
+  const tl = new THREE.Mesh(new THREE.PlaneGeometry(0.012, H, 1, 16), trimMat); tl.position.set(-HW - 0.006, H / 2, 0.025);
+  const tr = tl.clone(); tr.position.x = HW + 0.006;
+  const tt = new THREE.Mesh(new THREE.PlaneGeometry(2 * HW + 0.024, 0.012, 10, 1), trimMat); tt.position.set(0, H + 0.006, 0.025);
+  P.add(jl, jr, jt, tl, tr, tt);
+
+  // --- Cúpula del interior (no es skybox: solo el hemisferio de detrás) ---
+  const dome = new THREE.Mesh(new THREE.SphereGeometry(90, 40, 16, Math.PI, Math.PI, 0, Math.PI * 0.6), mat(U, {
+    side: THREE.BackSide, depthWrite: false,
+    vertexShader: VS_BASIC,
+    fragmentShader: `varying vec3 vLocal; varying vec3 vWorld; varying vec3 vN;
+      uniform vec3 uZenith;
+      void main(){
+        vec3 dir = normalize(vLocal);
+        float h = clamp(dir.y, 0.0, 1.0);
+        vec3 c = mix(uInFog * 1.04, uZenith, pow(h, 0.8));
+        c += uSunCol * uSun.w * pow(max(dot(dir, normalize(uSun.xyz)), 0.0), 7.0);
+        c += 0.02 * sin(vLocal.x * 0.05 + vLocal.y * 0.11 + uTime * 0.03);
+        gl_FragColor = vec4(c, 1.0);
+      }`
+  }, { uZenith: { value: C3(cfg.zenith) } }));
+  dome.position.z = BACK;
+  ctx.inside(dome, 190);
+
+  // --- Cono de luz que sale de la apertura ---
+  {
+    const L = cfg.cone[0], z0 = 0.03;
+    const NL = [-HW, 0, z0], NR = [HW, 0, z0], NTR = [HW, H, z0], NTL = [-HW, H, z0];
+    const FL = [-HW * 2.4, 0, L], FR = [HW * 2.4, 0, L], FTR = [HW * 1.9, H * 0.25, L], FTL = [-HW * 1.9, H * 0.25, L];
+    const pos = [], u = [];
+    for (const [a1, b1, c1, d1] of [[NTL, NTR, FTR, FTL], [NL, NTL, FTL, FL], [NR, FR, FTR, NTR]])
+      for (const v of [a1, b1, c1, a1, c1, d1]) { pos.push(...v); u.push(v[2] / L); }
+    const g = new THREE.BufferGeometry();
+    g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3)); g.setAttribute('aU', new THREE.Float32BufferAttribute(u, 1));
+    g.computeVertexNormals();
+    const cone = new THREE.Mesh(g, mat(U, {
+      transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, side: THREE.DoubleSide,
+      vertexShader: `attribute float aU; varying float vU; varying vec3 vLocal; varying float vF;
+        void main(){ vU = aU; vLocal = position; vec4 mv = modelViewMatrix * vec4(position,1.0);
+          vF = 1.0 - abs(dot(normalize(normalMatrix * normal), normalize(-mv.xyz))); gl_Position = projectionMatrix * mv; }`,
+      fragmentShader: `varying float vU; varying vec3 vLocal; varying float vF; uniform float uK;
+        void main(){ float a = uK * pow(1.0 - vU, 1.8) * pow(vF, 2.0) * (0.85 + 0.15 * sin(vLocal.x * 2.0 + uTime * 0.5)); gl_FragColor = vec4(uLight, a); }`
+    }, { uK: { value: cfg.cone[1] } }));
+    cone.renderOrder = 25; exterior.add(cone);
+  }
+
+  cfg.build(ctx);
+  portals.push({ P, U, inv, cfg });
+  return P;
+}
+
+// ==================================================================
+// Las cuatro escenas
+// ==================================================================
+const SCENES = [
+  // ---------- 1. Marea verde (ref. 1): prado en niebla blanca, hierba que inunda el suelo
+  {
+    name: 'Marea verde',
+    inFog: [0.80, 0.84, 0.82], inDens: 0.052, zenith: [0.70, 0.75, 0.74],
+    light: [0.86, 0.93, 0.86], inLight: [0.95, 1.0, 0.95], sun: [0.2, 1, -0.4, 0], cone: [4.5, 0.035],
+    sound: { type: 'lowpass', f: 520, vol: 0.9 },
+    build(c) {
+      const hgt = (x, z) => {
+        if (z > -2) return 0;
+        const k = smooth(-2, -25, z) * (1 + (-z) * 0.08);
+        return Math.max(0, 0.6 + 0.6 * Math.sin(x * 0.21 + 1.1) * Math.cos(z * 0.17) + 0.4 * Math.sin(x * 0.07 - z * 0.11)) * k;
+      };
+      c.ground(70, 70, BACK, 60, 60, hgt, [0.07, 0.11, 0.06], [0.24, 0.33, 0.19], 0.25);
+      const look = { root: [0.02, 0.04, 0.018], tip: [0.25, 0.39, 0.16], tip2: [0.42, 0.52, 0.30], bend: 0.3 };
+      const inner = [];
+      while (inner.length < 3600 * K) {
+        const x = (rnd() * 2 - 1) * 9, z = BACK - rnd() * 14;
+        const wedge = HW + (-z) * 0.5 + 1.5;
+        if (rnd() > 1 - smooth(wedge, wedge + 3, Math.abs(x))) continue;
+        inner.push({ a: [x, hgt(x, z), z, rnd() * 6.283], b: [(0.65 + 0.45 * rnd()), 0.9 + rnd() * 0.6, rnd(), 1] });
+      }
+      c.grass(GEO.tuft, inner, look, true);
+      const spill = (x, z) => {
+        const w = HW * 1.1 + z * 0.6 + n2(x * 0.5, z * 0.5) * 0.4;
+        return Math.max(0, (1 - smooth(w * 0.55, w, Math.abs(x))) * (1 - smooth(1.8, 4.8, z + n2(x * 0.3 + 4, z * 0.3))));
+      };
+      const outer = [];
+      while (outer.length < 5200 * K) {
+        const x = (rnd() * 2 - 1) * 5, z = -0.25 + rnd() * 5.6, f = spill(x, z);
+        if (rnd() > f) continue;
+        const clump = 0.55 + 0.45 * (0.5 + 0.5 * n2(x * 1.3 + 2.1, z * 1.1 - 0.7));
+        outer.push({ a: [x, 0, z, rnd() * 6.283], b: [(0.15 + 0.7 * Math.pow(f, 0.8)) * clump * (0.75 + 0.5 * rnd()), 0.8 + rnd() * 0.6, rnd(), f] });
+      }
+      c.grass(GEO.tuft, outer, look, false);
+      c.fog(Math.round(12 * K), () => [[(rnd() * 2 - 1) * 6, 0.6 + rnd() * 2.5, -3 - rnd() * 17, 4 + rnd() * 4], [rnd(), 0, 0, 0.32]], true);
+      c.fog(Math.round(10 * K), () => [[(rnd() * 2 - 1) * 1.1, 0.25 + rnd() * 0.35, 0, 1.5 + rnd()], [rnd(), 0.03 + rnd() * 0.015, 1, 0.2]], false, [-0.2, 4.2]);
+    }
+  },
+  // ---------- 2. Bosque de umbral (ref. 2): coníferas a contraluz, parche de suelo y ramas que salen
+  {
+    name: 'Bosque de umbral',
+    inFog: [0.84, 0.80, 0.52], inDens: 0.065, zenith: [0.60, 0.62, 0.42],
+    light: [1.0, 0.90, 0.58], inLight: [1.15, 1.08, 0.78], sun: [0.1, 0.18, -1, 0.55], sunCol: [1.0, 0.92, 0.6], cone: [3.5, 0.05],
+    sound: { type: 'bandpass', f: 1400, vol: 0.5 },
+    build(c) {
+      const hgt = (x, z) => z > -1 ? 0 : smooth(-1, -10, z) * (0.35 * Math.sin(x * 0.4) * Math.cos(z * 0.3) + 0.3 + (-z) * 0.03);
+      c.ground(70, 70, BACK, 50, 50, hgt, [0.05, 0.07, 0.03], [0.17, 0.2, 0.09], 0.4);
+      const moss = { root: [0.03, 0.05, 0.02], tip: [0.30, 0.42, 0.12], tip2: [0.44, 0.50, 0.18], bend: 0.12, flowers: true };
+      const fernLook = { root: [0.04, 0.08, 0.03], tip: [0.22, 0.42, 0.10], tip2: [0.40, 0.58, 0.16], bend: 0.06 };
+      const inner = [], innerF = [], trees = [];
+      while (inner.length < 2400 * K) {
+        const x = (rnd() * 2 - 1) * 8, z = BACK - rnd() * 12;
+        if (Math.abs(x) > HW + (-z) * 0.55 + 2) continue;
+        inner.push({ a: [x, hgt(x, z), z, rnd() * 6.283], b: [0.15 + 0.25 * rnd(), 1 + rnd(), rnd(), 1] });
+      }
+      while (innerF.length < 450 * K) {
+        const x = (rnd() * 2 - 1) * 8, z = BACK - 0.3 - rnd() * 12;
+        if (Math.abs(x) > HW + (-z) * 0.55 + 2) continue;
+        innerF.push({ a: [x, hgt(x, z), z, rnd() * 6.283], b: [0.8 + 0.7 * rnd(), 0.9 + 0.8 * rnd(), rnd(), 1] });
+      }
+      while (trees.length < 90) {
+        const z = -6.5 - rnd() * 40, x = (rnd() * 2 - 1) * (3.5 + (-z) * 0.75);
+        trees.push({ a: [x, hgt(x, z) - 0.1, z, rnd() * 6.283], b: [7 + rnd() * 9, 1.1 + rnd() * 0.5, rnd(), 0] });
+      }
+      c.grass(GEO.tuft, inner, moss, true);
+      c.grass(GEO.fern, innerF, fernLook, true);
+      c.props(GEO.tree, trees, true);
+      // Árbol puente: crece detrás del canto izquierdo y sus ramas salen al exterior
+      const bridge = [{ a: [-2.05, 0, -0.85, 0.4], b: [5.6, 1.2, 0.5, 0] }];
+      c.props(GEO.tree, bridge, true);
+      c.props(GEO.tree, bridge, false, BACK);
+      // Desborde: parche elíptico de suelo con flores, helechos y piedras
+      const patch = (x, z) => Math.max(0, 1 - smooth(0.55, 1.0, Math.hypot(x / 1.75, (z - 0.75) / 1.6) + 0.12 * n2(x * 2, z * 2)));
+      const outer = [], outerF = [], stones = [];
+      while (outer.length < 1700 * K) {
+        const x = (rnd() * 2 - 1) * 2.3, z = -0.25 + rnd() * 3, f = patch(x, z);
+        if (rnd() > f) continue;
+        outer.push({ a: [x, 0, z, rnd() * 6.283], b: [(0.1 + 0.25 * f) * (0.7 + 0.6 * rnd()), 1 + rnd(), rnd(), f] });
+      }
+      while (outerF.length < 40 * K) {
+        const x = -1.9 + rnd() * 1.4 + (rnd() < 0.3 ? 2.6 : 0), z = -0.2 + rnd() * 1.2;
+        outerF.push({ a: [x, 0, z, rnd() * 6.283], b: [0.9 + 0.6 * rnd(), 1.0 + 0.7 * rnd(), rnd(), 0.8] });
+      }
+      [[0.5, 0.6, 0.55], [-0.7, 1.4, 0.4], [1.1, 0.3, 0.32], [0.1, 1.9, 0.25], [-1.25, 0.25, 0.45]].forEach(([x, z, s]) =>
+        stones.push({ a: [x, 0, z, rnd() * 6.283], b: [s, 1, rnd(), 0] }));
+      c.grass(GEO.tuft, outer, moss, false);
+      c.grass(GEO.fern, outerF, fernLook, false);
+      c.props(GEO.stone, stones, false);
+      c.fog(Math.round(10 * K), () => [[(rnd() * 2 - 1) * 7, 1 + rnd() * 4, -4 - rnd() * 20, 5 + rnd() * 5], [rnd(), 0, 0, 0.28]], true);
+      c.motes(Math.round(220 * K), () => [(rnd() * 2 - 1) * 1.8, 0.3 + rnd() * 3.0, rnd() * 4], `
+        p.z = mod(p.z + uTime * (0.04 + aS * 0.04), 4.0) - 0.2;
+        p.x += sin(uTime * 0.3 + aS * 30.0) * 0.25; p.y += sin(uTime * 0.21 + aS * 17.0) * 0.2;`, 1.6);
+    }
+  },
+  // ---------- 3. Río: fragmento de vídeo convertido en splats 2,5D + desborde de agua procedural
+  {
+    name: 'Río (vídeo 2,5D)',
+    inFog: [0.84, 0.88, 0.74], inDens: 0.02, zenith: [0.93, 0.94, 0.84],
+    light: [0.80, 0.92, 0.70], inLight: [0.9, 1.0, 0.85], sun: [0.2, 0.5, -1, 0.3], sunCol: [1.0, 0.97, 0.85], cone: [5.0, 0.03],
+    sound: { type: 'lowpass', f: 700, vol: 1.0 },
+    build(c) {
+      // La lámina de agua continúa el río del vídeo hacia el espacio oscuro y refleja la apertura
+      const sg = new THREE.PlaneGeometry(9, 6.2, 1, 1); sg.rotateX(-Math.PI / 2); sg.translate(0, 0.004, BACK + 3.1);
+      const sheet = new THREE.Mesh(sg, mat(c.U, waterOpts, { uSheet: { value: 1 }, uDeep: { value: C3([0.02, 0.04, 0.03]) } }));
+      sheet.renderOrder = 15; c.exterior.add(sheet);
+      // El fotograma del vídeo como malla con relieve (profundidad estimada), recortada por la ventana
+      window.splatReady = false;
+      const riverMat = mat(c.U, {
+        side: THREE.DoubleSide,
+        vertexShader: `varying vec2 vUv; varying vec3 vLocal; varying vec3 vWorld;
+          void main(){ vUv = uv; vLocal = position; vec4 w = modelMatrix * vec4(position,1.0); vWorld = w.xyz; gl_Position = projectionMatrix * viewMatrix * w; }`,
+        fragmentShader: `uniform sampler2D uMap; varying vec2 vUv; varying vec3 vLocal; varying vec3 vWorld;
+          void main(){
+            vec2 uv = vUv;
+            float water = 1.0 - smoothstep(0.03, 0.12, vLocal.y);          // el agua del vídeo ondula un poco
+            uv.x += water * 0.0022 * sin(uv.y * 190.0 + uTime * 2.1);
+            uv.y += water * 0.0014 * sin(uv.x * 150.0 - uTime * 1.7);
+            float edge = smoothstep(1.0, 0.9, vUv.y) * smoothstep(0.0, 0.06, vUv.x) * smoothstep(1.0, 0.94, vUv.x);
+            if (fract(sin(dot(gl_FragCoord.xy, vec2(12.9898, 78.233))) * 43758.5453) > edge) discard;  // bordes que se disuelven en la bóveda
+            vec3 col = texture2D(uMap, uv).rgb;
+            gl_FragColor = vec4(dualFog(col, vLocal, vWorld), 1.0);
+          }`
+      }, { uMap: { value: null } });
+      Promise.all([import('./rio_mesh.js'), new THREE.TextureLoader().loadAsync('./rio_tex.jpg')]).then(([m, tex]) => {
+        const { w, h, data } = m.default;
+        const bin = atob(data), bytes = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+        const f = new Float32Array(bytes.buffer), n = w * h;
+        const pos = new Float32Array(n * 3), uv = new Float32Array(n * 2), dist = new Float32Array(n);
+        for (let i = 0; i < n; i++) {
+          pos[i * 3] = f[i * 6]; pos[i * 3 + 1] = f[i * 6 + 1]; pos[i * 3 + 2] = f[i * 6 + 2];
+          uv[i * 2] = f[i * 6 + 3]; uv[i * 2 + 1] = f[i * 6 + 4]; dist[i] = f[i * 6 + 5];
+        }
+        const idx = [];
+        for (let y = 0; y < h - 1; y++) for (let x = 0; x < w - 1; x++) {
+          const a = y * w + x, b = a + 1, cc = a + w, d = cc + 1;
+          const lo = Math.min(dist[a], dist[b], dist[cc], dist[d]), hi = Math.max(dist[a], dist[b], dist[cc], dist[d]);
+          if (!(1 / lo - 1 / hi > 0.012 && hi / lo > 1.05)) idx.push(a, cc, b, b, cc, d);  // sin "telas" entre primer plano y fondo
+        }
+        const g = new THREE.BufferGeometry();
+        g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+        g.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
+        g.setIndex(new THREE.BufferAttribute(new Uint32Array(idx), 1));
+        g.computeBoundingSphere();
+        tex.colorSpace = THREE.NoColorSpace; tex.anisotropy = 4;
+        riverMat.uniforms.uMap.value = tex;
+        c.inside(new THREE.Mesh(g, riverMat));
+        // Bóveda: el paneo del vídeo, desenfocado, prolongado hacia copas y luz
+        const Rm = m.default.R, R3 = new THREE.Matrix3().set(Rm[0][0], Rm[0][1], Rm[0][2], Rm[1][0], Rm[1][1], Rm[1][2], Rm[2][0], Rm[2][1], Rm[2][2]);
+        const domeTex = new THREE.TextureLoader().load('./rio_boveda.jpg'); domeTex.colorSpace = THREE.NoColorSpace;
+        const vault = new THREE.Mesh(new THREE.SphereGeometry(70, 48, 24, Math.PI, Math.PI, 0, Math.PI * 0.62), mat(c.U, {
+          side: THREE.BackSide, depthWrite: false,
+          vertexShader: `varying vec3 vDir; varying vec3 vLocal; varying vec3 vWorld;
+            void main(){ vDir = position; vec4 w = modelMatrix * vec4(position,1.0); vWorld = w.xyz; vLocal = position; gl_Position = projectionMatrix * viewMatrix * w; }`,
+          fragmentShader: `uniform sampler2D uVault; uniform mat3 uR; varying vec3 vDir; varying vec3 vLocal; varying vec3 vWorld;
+            void main(){
+              vec3 d = normalize(transpose(uR) * normalize(vDir));
+              float yaw = atan(d.x, -d.z), pitch = asin(clamp(d.y, -1.0, 1.0));
+              vec2 uv = vec2((yaw + 1.5708) / 3.14159, 1.0 - (1.5708 - pitch) / 1.91986);
+              gl_FragColor = vec4(texture2D(uVault, clamp(uv, 0.001, 0.999)).rgb, 1.0);
+            }`
+        }, { uVault: { value: domeTex }, uR: { value: R3 } }));
+        vault.position.set(0, 1.6, m.default.camZ);
+        c.inside(vault, 195);
+        // Follaje recortado del propio vídeo, colgando sobre la escena: tapa la línea de las copas
+        const leafTex = new THREE.TextureLoader().load('./rio_follaje.png'); leafTex.colorSpace = THREE.NoColorSpace;
+        const leafMat = mat(c.U, {
+          side: THREE.DoubleSide,
+          vertexShader: `varying vec2 vUv; varying vec3 vLocal; varying vec3 vWorld;
+            void main(){ vUv = uv; vec4 w = modelMatrix * vec4(position,1.0); vWorld = w.xyz;
+              vLocal = (uPInv * w).xyz; gl_Position = projectionMatrix * viewMatrix * w; }`,
+          fragmentShader: `uniform sampler2D uLeaf; varying vec2 vUv; varying vec3 vLocal; varying vec3 vWorld;
+            void main(){ vec4 t = texture2D(uLeaf, vUv); if (t.a < 0.25 + 0.6 * fract(sin(dot(gl_FragCoord.xy, vec2(12.9898, 78.233))) * 43758.5453)) discard;
+              gl_FragColor = vec4(dualFog(t.rgb * 0.82, vLocal, vWorld), 1.0); }`
+        }, { uLeaf: { value: leafTex }, uPInv: { value: c.P.matrixWorld.clone().invert() } });
+        leafMat.vertexShader = 'uniform mat4 uPInv;\n' + leafMat.vertexShader;
+        [[-2.6, 4.3, -1.6, 3.4, 0, 0.25], [-0.6, 4.9, -2.8, 4.2, 1, -0.1], [1.4, 4.5, -1.9, 3.6, 0, 0.15], [3.2, 4.0, -3.4, 3.8, 1, -0.3],
+         [-4.2, 3.6, -3.8, 4.0, 1, 0.5], [0.4, 5.6, -4.6, 5.0, 0, 0.0], [4.8, 3.8, -5.5, 4.4, 0, -0.5]].forEach(([x, y, z, sz, half, ry]) => {
+          const pg = new THREE.PlaneGeometry(sz, sz);
+          const uvA = pg.attributes.uv; for (let i = 0; i < uvA.count; i++) uvA.setX(i, uvA.getX(i) * 0.5 + half * 0.5);
+          const card = new THREE.Mesh(pg, leafMat); card.position.set(x, y, z); card.rotation.set(-0.12, ry, 0);
+          c.inside(card, 210);
+        });
+        window.splatReady = true;
+      }).catch(e => { console.warn('No se pudo cargar el río', e); window.splatReady = true; });
+      // Agua interior bajo el río del vídeo: rellena cualquier hueco a nivel del agua
+      const wg = new THREE.PlaneGeometry(90, 80); wg.rotateX(-Math.PI / 2); wg.translate(0, -0.12, BACK - 40);
+      c.inside(new THREE.Mesh(wg, mat(c.U, Object.assign({}, waterOpts, { transparent: false, depthWrite: true }),
+        { uSheet: { value: 0 }, uDeep: { value: C3([0.1, 0.16, 0.11]) } })));
+      // Vegetación de orilla en los bordes de la lengua y cruzando el canto derecho
+      const look = { root: [0.02, 0.04, 0.02], tip: [0.22, 0.36, 0.14], tip2: [0.40, 0.50, 0.22], bend: 0.09 };
+      const outer = [];
+      [[1.25, 0.1, 40], [-1.35, 0.6, 25], [1.7, 2.0, 18], [-1.9, 2.8, 14], [1.6, -0.25, 30]].forEach(([cx, cz, n]) => {
+        for (let i = 0; i < n * K; i++) {
+          const x = cx + (rnd() - 0.5) * 0.6, z = Math.max(-0.25, cz + (rnd() - 0.5) * 0.6);
+          outer.push({ a: [x, 0, z, rnd() * 6.283], b: [0.6 + 0.8 * rnd(), 0.8 + rnd() * 0.5, rnd(), 0.8] });
+        }
+      });
+      c.grass(GEO.reed, outer, look, false);
+      c.fog(Math.round(10 * K), () => [[(rnd() * 2 - 1) * 1.0, 0.12 + rnd() * 0.2, 0, 1.6 + rnd()], [rnd(), 0.022 + rnd() * 0.012, 1, 0.2]], false, [-0.2, 5.2], 0.18);
+    }
+  },
+  // ---------- 4. Duna que cae: desierto con viento; la arena cae del umbral (interior 40 cm más alto)
+  {
+    name: 'Duna que cae',
+    inFog: [0.88, 0.74, 0.54], inDens: 0.04, zenith: [0.72, 0.62, 0.50],
+    light: [1.0, 0.80, 0.55], inLight: [1.05, 0.92, 0.75], sun: [0.8, 0.35, -0.5, 0.35], sunCol: [1.0, 0.85, 0.6], cone: [4.0, 0.04],
+    sound: { type: 'highpass', f: 1800, vol: 0.45 },
+    build(c) {
+      const dunes = (x, z) => {
+        if (z > -1.2) return 0.4;
+        const k = smooth(-1.2, -10, z) * (1 + (-z) * 0.05);
+        const d = Math.pow(Math.abs(Math.sin(x * 0.16 + z * 0.06 + 0.6 * Math.sin(z * 0.11))), 0.7) * 2.2 + 0.8 * Math.sin(x * 0.05 - z * 0.04);
+        return 0.4 + Math.max(0, d) * k;
+      };
+      c.ground(80, 70, BACK, 80, 70, dunes, [0.50, 0.37, 0.24], [0.82, 0.67, 0.47], 0.12);
+      // Abanico de arena exterior: empieza a 40 cm en el umbral y se derrama hasta el suelo
+      const pile = (x, z) => {
+        const zz = z - BACK, along = Math.pow(Math.max(0, 1 - zz / 3.4), 1.4);
+        const w = 1.15 + zz * 0.35;
+        return 0.4 * along * (1 - smooth(w, w + 0.9 + zz * 0.4, Math.abs(x))) + 0.012 * Math.sin(x * 9 + z * 4) * along;
+      };
+      c.ground(7, 3.8, BACK + 3.8, 70, 38, pile, [0.42, 0.31, 0.2], [0.75, 0.6, 0.42], 1.2, false);
+      c.fog(Math.round(10 * K), () => [[(rnd() * 2 - 1) * 9, 0.5 + rnd() * 3, -3 - rnd() * 20, 6 + rnd() * 5], [rnd(), 0, 0, 0.3]], true);
+      c.fog(Math.round(9 * K), () => [[(rnd() * 2 - 1) * 1.0, 0.3 + rnd() * 0.5, 0, 1.4 + rnd()], [rnd(), 0.04 + rnd() * 0.02, 1, 0.18]], false, [-0.2, 4.0], 0.3);
+      // Granos: unos se deslizan por el abanico, otros vuelan desde el borde
+      c.motes(Math.round(700 * K), (i) => [(rnd() * 2 - 1) * 1.1, i % 3 === 0 ? 1 : 0, rnd()], `
+        float u = fract(p.z + uTime * (0.08 + aS * 0.1));
+        if (p.y > 0.5) {
+          p = vec3(p.x * (1.0 + u * 1.5), 0.45 + aS * 1.2 - u * u * 0.9, -0.3 + u * 4.5);
+        } else {
+          float zz = u * 3.4; float along = pow(max(0.0, 1.0 - zz / 3.4), 1.4);
+          float xx = p.x * (1.0 + u * 0.6);
+          p = vec3(xx, 0.4 * along + 0.02, -0.3 + zz);
+        }`, 2.2);
+    }
+  }
+];
+SCENES.forEach((cfg, i) => buildPortal(cfg, i));
+
+// ==================================================================
+// Suelo común: casi negro, recibe los charcos de luz de las cuatro ventanas
+// ==================================================================
+{
+  const g = new THREE.PlaneGeometry(140, 140, 140, 140); g.rotateX(-Math.PI / 2); g.translate(0, -0.03, 0);
+  const U = Object.assign({}, G, { uHW: { value: HW }, uH: { value: H } });
+  const floor = new THREE.Mesh(g, new THREE.ShaderMaterial({
+    uniforms: Object.assign(U, {
+      uPInv: { value: portals.map(p => p.inv) },
+      uPL: { value: portals.map(p => new THREE.Color(...p.cfg.light)) }
+    }),
+    vertexShader: `varying vec3 vWorld; void main(){ vec4 w = modelMatrix * vec4(position,1.0); vWorld = w.xyz; gl_Position = projectionMatrix * viewMatrix * w; }`,
+    fragmentShader: `uniform float uHW; uniform float uH; uniform mat4 uPInv[4]; uniform vec3 uPL[4]; varying vec3 vWorld;
+      float pl(vec3 p){ vec3 q = vec3(clamp(p.x,-uHW,uHW), clamp(p.y,0.0,uH), 0.0); vec3 v = p - q; float d = length(v) + 0.05;
+        return pow(clamp(p.z / d, 0.0, 1.0), 0.7) / (1.0 + 0.28 * d * d); }
+      void main(){
+        vec3 c = vec3(0.004);
+        for (int i = 0; i < 4; i++) { vec3 l = (uPInv[i] * vec4(vWorld, 1.0)).xyz; l.y += 0.15; c += uPL[i] * pl(l) * vec3(0.16, 0.19, 0.15); }
+        float d = distance(cameraPosition, vWorld);
+        gl_FragColor = vec4(mix(c, vec3(0.0), 1.0 - exp(-pow(0.055 * d, 2.0))), 1.0);
+      }`
+  }));
+  floor.material.depthWrite = false; floor.renderOrder = -10;   // base: nunca tapa lo que está sobre él (la distorsión no lo hace asomar)
+  scene.add(floor);
+}
+
+// ==================================================================
+// Filtración periférica (opción C): otras temporalidades se cuelan
+// por la visión periférica. Una esfera, un draw call, una textura.
+// Lo que miras (±clear°) queda intacto; desde full° la periferia es 100%.
+// ==================================================================
+const FILT_ON0 = params.get('filt') !== '0';
+const LEAK = params.get('leak') !== '0';           // ?leak=0: solo la distorsión, sin filtración
+const FILT = { clear: +(params.get('clear') || 10), full: +(params.get('full') || 30), amt: +(params.get('amt') || 1) };
+function makeNoiseTex(size = 128) {
+  // 4 campos de ruido independientes (RGBA), periódicos en u para cerrar el giro de 360°
+  const data = new Uint8Array(size * size * 4);
+  const fields = [];
+  for (let ch = 0; ch < 4; ch++) {
+    const f = new Float32Array(size * size);
+    for (const [cells, w] of [[6, 0.7], [14, 0.3]]) {
+      const g = Array.from({ length: cells * cells }, () => rnd());
+      for (let y = 0; y < size; y++) for (let x = 0; x < size; x++) {
+        const gx = x / size * cells, gy = y / size * cells;
+        const x0 = Math.floor(gx), y0 = Math.floor(gy), tx = gx - x0, ty = gy - y0;
+        const sx = tx * tx * (3 - 2 * tx), sy = ty * ty * (3 - 2 * ty);
+        const at = (i, j) => g[((j % cells) * cells) + (i % cells)];
+        const a = at(x0, y0) + (at(x0 + 1, y0) - at(x0, y0)) * sx;
+        const b = at(x0, y0 + 1) + (at(x0 + 1, y0 + 1) - at(x0, y0 + 1)) * sx;
+        f[y * size + x] += (a + (b - a) * sy) * w;
+      }
+    }
+    let lo = 1e9, hi = -1e9; for (const v of f) { lo = Math.min(lo, v); hi = Math.max(hi, v); }
+    fields.push(f.map(v => (v - lo) / (hi - lo)));
+  }
+  for (let i = 0; i < size * size; i++) for (let ch = 0; ch < 4; ch++) data[i * 4 + ch] = Math.round(fields[ch][i] * 255);
+  const t = new THREE.DataTexture(data, size, size, THREE.RGBAFormat);
+  t.wrapS = t.wrapT = THREE.RepeatWrapping; t.magFilter = t.minFilter = THREE.LinearFilter; t.needsUpdate = true;
+  return t;
+}
+const filtAtlas = new THREE.TextureLoader().load('./filtracion_atlas.jpg');
+filtAtlas.colorSpace = THREE.NoColorSpace;          // mismos valores que escriben los shaders de la escena
+filtAtlas.minFilter = THREE.LinearMipmapLinearFilter; filtAtlas.anisotropy = 1;
+const filtU = {
+  uAtlas: { value: filtAtlas }, uNoise: { value: makeNoiseTex() }, uTime: G.uTime,
+  uHead: { value: new THREE.Vector3(0, 1.6, 0) },
+  uCosClear: { value: Math.cos(FILT.clear * Math.PI / 180) }, uCosFull: { value: Math.cos(FILT.full * Math.PI / 180) },
+  uAmt: { value: FILT_ON0 ? FILT.amt : 0 }, uMute: { value: new THREE.Vector4() }
+};
+const filt = new THREE.Mesh(new THREE.SphereGeometry(20, 40, 20), new THREE.ShaderMaterial({
+  uniforms: filtU, side: THREE.BackSide, transparent: true, depthTest: false, depthWrite: false,
+  vertexShader: /* glsl */`uniform vec3 uHead; varying vec3 vView; varying vec3 vDir;
+    void main(){ vec4 w = modelMatrix * vec4(position, 1.0); vDir = w.xyz - uHead; vec4 v = viewMatrix * w; vView = v.xyz; gl_Position = projectionMatrix * v; }`,
+  fragmentShader: /* glsl */`uniform sampler2D uAtlas; uniform sampler2D uNoise; uniform float uTime;
+    uniform float uCosClear; uniform float uCosFull; uniform float uAmt; uniform vec4 uMute;
+    varying vec3 vView; varying vec3 vDir;
+    void main(){
+      // excentricidad respecto al centro de la vista de cada ojo (sin retraso: usa la pose actual)
+      float c = -normalize(vView).z;
+      float k = (1.0 - smoothstep(uCosFull, uCosClear, c)) * uAmt;
+      if (k < 0.003) discard;
+      // dirección en el mundo: lo filtrado queda anclado al mundo, no a la cabeza
+      vec3 d = normalize(vDir);
+      float yaw = atan(d.x, -d.z), pit = asin(clamp(d.y, -1.0, 1.0));
+      float U = yaw / 6.2831853;
+      vec4 n1 = texture2D(uNoise, vec2(U * 2.0, pit * 0.45 + uTime * 0.006));
+      vec4 n2 = texture2D(uNoise, vec2(U * 5.0, pit * 1.1 - uTime * 0.011));
+      vec4 f = (n1 * 0.68 + n2.wzyx * 0.32) * (1.0 - uMute);
+      float th = mix(0.90, 0.56, k);
+      vec4 m = smoothstep(vec4(th), vec4(th + 0.13), f);
+      float best = m.x, idx = 0.0;
+      if (m.y > best) { best = m.y; idx = 1.0; }
+      if (m.z > best) { best = m.z; idx = 2.0; }
+      if (m.w > best) { best = m.w; idx = 3.0; }
+      float shade = 0.16 * k;                         // penumbra entre filtraciones
+      if (best < 0.004) { gl_FragColor = vec4(0.0, 0.0, 0.0, shade); return; }
+      vec2 flow = (n2.xy - 0.5) * 0.06 * k;           // la materia filtrada fluye un poco
+      float uu = abs(fract(U * 5.0 + flow.x) * 2.0 - 1.0);
+      float vv = clamp(0.55 + pit / 1.7 + flow.y, 0.06, 0.97);
+      vec2 cuv = vec2(uu * 0.235, vv);
+      vec3 col = textureGrad(uAtlas, vec2((idx + 0.015) * 0.25, 0.0) + cuv, dFdx(cuv), dFdy(cuv)).rgb;
+      float rim = best * (1.0 - best) * 4.0;          // borde luminoso donde el presente se rasga
+      col += col * rim * 0.45;
+      float a = mix(shade, 0.92 * k, best);
+      gl_FragColor = vec4(col * (best * 0.92 * k / max(a, 1e-3)), a);
+    }`
+}));
+filt.frustumCulled = false; filt.renderOrder = 10000;
+scene.add(filt);
+const filtFwd = new THREE.Vector3(), filtMute = new THREE.Vector4();
+let filtOn = FILT_ON0, filtBtn = false;
+function filtUpdate(dt = 0.016) {
+  camera.getWorldPosition(filt.position); filtU.uHead.value.copy(filt.position);
+  camera.getWorldDirection(filtFwd);
+  // la ventana que miras no se filtra a sí misma en tu periferia
+  const look = Math.atan2(filtFwd.x, -filtFwd.z);
+  for (let i = 0; i < 4; i++) {
+    const toW = Math.atan2(R * Math.sin(ANGLES[i]) - filt.position.x, -(-R * Math.cos(ANGLES[i]) - filt.position.z));
+    let dA = Math.abs(look - toW) % (Math.PI * 2); dA = Math.min(dA, Math.PI * 2 - dA);
+    filtMute.setComponent(i, smooth(0.45, 0.2, dA));
+  }
+  filtU.uMute.value.lerp(filtMute, Math.min(1, dt * 3));
+  // alternar con A (mando derecho) o tecla F, para comparar rendimiento
+  if (renderer.xr.isPresenting) {
+    let pressed = false;
+    for (const src of renderer.xr.getSession().inputSources)
+      if (src.handedness === 'right' && src.gamepad && src.gamepad.buttons[4] && src.gamepad.buttons[4].pressed) pressed = true;
+    if (pressed && !filtBtn) filtOn = !filtOn; filtBtn = pressed;
+  }
+  const target = filtOn ? FILT.amt : 0;
+  filtU.uAmt.value += (target - filtU.uAmt.value) * Math.min(1, dt * 2.5);
+  filt.visible = filtU.uAmt.value > 0.002 && LEAK;
+}
+addEventListener('keydown', e => { if (e.code === 'KeyF') filtOn = !filtOn; });
+
+// ==================================================================
+// Agujero blanco al centro: "volver al inicio"
+// Se activa al entrar en él caminando, al apuntarlo y apretar el gatillo
+// (Quest) o con un clic (escritorio). Fundido a blanco y regreso al inicio.
+// ==================================================================
+const SPAWN_YAW = Math.PI / 4;                     // en diagonal: el agujero blanco se ve contra la oscuridad entre dos ventanas
+const SPAWN = new THREE.Vector3(3.3 * Math.sin(SPAWN_YAW), 0, 3.3 * Math.cos(SPAWN_YAW));
+const WH_POS = new THREE.Vector3(0, 1.45, 0);
+rig.position.copy(SPAWN);
+function radialTex(stops, size = 256) {
+  const c = document.createElement('canvas'); c.width = c.height = size;
+  const g = c.getContext('2d'), gr = g.createRadialGradient(size / 2, size / 2, 0, size / 2, size / 2, size / 2);
+  for (const [o, col] of stops) gr.addColorStop(o, col);
+  g.fillStyle = gr; g.fillRect(0, 0, size, size);
+  const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.NoColorSpace; return t;
+}
+const wh = new THREE.Group(); wh.position.copy(WH_POS); scene.add(wh);
+const whCore = new THREE.Mesh(new THREE.SphereGeometry(0.09, 24, 16), new THREE.MeshBasicMaterial({ color: 0xffffff }));
+wh.add(whCore);
+const haloMat = new THREE.SpriteMaterial({ map: radialTex([[0, 'rgba(255,255,255,1)'], [0.12, 'rgba(255,255,255,0.85)'], [0.35, 'rgba(225,240,232,0.22)'], [1, 'rgba(200,220,210,0)']]),
+  blending: THREE.AdditiveBlending, depthWrite: false, transparent: true });
+const halo = new THREE.Sprite(haloMat); halo.scale.setScalar(1.3); wh.add(halo);
+const halo2 = new THREE.Sprite(haloMat.clone()); halo2.material.opacity = 0.35; halo2.scale.setScalar(3.4); wh.add(halo2);
+// charco de luz blanca en el suelo
+const pool = new THREE.Mesh(new THREE.PlaneGeometry(4.5, 4.5, 8, 8), new THREE.MeshBasicMaterial({
+  map: radialTex([[0, 'rgba(255,255,255,0.32)'], [0.4, 'rgba(220,235,228,0.08)'], [1, 'rgba(0,0,0,0)']]),
+  blending: THREE.AdditiveBlending, depthWrite: false, transparent: true }));
+pool.rotation.x = -Math.PI / 2; pool.position.set(0, -0.02, 0); scene.add(pool);
+// rótulo
+{
+  const c = document.createElement('canvas'); c.width = 1024; c.height = 160;
+  const g = c.getContext('2d'); g.fillStyle = 'rgba(240,246,242,0.92)';
+  g.font = '300 76px "Helvetica Neue", Helvetica, Arial, sans-serif'; g.textAlign = 'center'; g.textBaseline = 'middle';
+  g.fillText('volver al inicio', 512, 80);
+  const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.NoColorSpace;
+  const label = new THREE.Sprite(new THREE.SpriteMaterial({ map: t, transparent: true, depthWrite: false }));
+  label.scale.set(1.3, 0.2, 1); label.position.set(0, -0.48, 0); wh.add(label);
+}
+// fundido a blanco (esfera pequeña alrededor de la cabeza)
+const fadeMat = new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0, side: THREE.BackSide, depthTest: false, depthWrite: false });
+const fade = new THREE.Mesh(new THREE.SphereGeometry(0.3, 16, 8), fadeMat);
+fade.renderOrder = 20000; fade.frustumCulled = false; fade.visible = false; scene.add(fade);
+let whState = 0, whT = 0, whArmed = true;          // 0 reposo · 1 blanqueando · 2 volviendo
+function whTrigger() { if (whState === 0) { whState = 1; whT = 0; } }
+function whRestart() {
+  rig.position.copy(SPAWN);
+  if (renderer.xr.isPresenting) rig.rotation.set(0, SPAWN_YAW, 0); else { rig.rotation.set(0, 0, 0); yaw = SPAWN_YAW; pitch = 0; }
+  if (typeof growStart !== 'undefined') growStart = clock.elapsedTime;
+  // aquí, en DECOHERENCIA, se emitiría el evento para reiniciar el recorrido del bosque
+  window.dispatchEvent(new CustomEvent('volver-al-inicio'));
+}
+const whHead = new THREE.Vector3();
+function whUpdate(dt, t) {
+  const s = 1 + 0.08 * Math.sin(t * 1.7) + 0.04 * Math.sin(t * 4.3);
+  halo.scale.setScalar(1.3 * s); halo2.scale.setScalar(3.4 * (2 - s));
+  camera.getWorldPosition(whHead);
+  const d = whHead.distanceTo(WH_POS);
+  if (d > 1.2) whArmed = true;
+  if (whArmed && d < 0.55) { whArmed = false; whTrigger(); }
+  fade.position.copy(whHead);
+  if (whState === 1) {
+    whT += dt; fadeMat.opacity = Math.min(1, whT / 0.7);
+    if (whT >= 0.95) { whRestart(); whState = 2; whT = 0; whArmed = false; }
+  } else if (whState === 2) {
+    whT += dt; fadeMat.opacity = Math.max(0, 1 - whT / 1.6);
+    if (whT >= 1.6) whState = 0;
+  }
+  fade.visible = fadeMat.opacity > 0.001;
+}
+// apuntar y disparar (Quest) / clic (escritorio)
+const whRay = new THREE.Raycaster(), whTarget = new THREE.Sphere(WH_POS, 0.45);
+for (let i = 0; i < 2; i++) {
+  const ctrl = renderer.xr.getController(i); rig.add(ctrl);
+  ctrl.addEventListener('select', () => {
+    ctrl.updateMatrixWorld(true);
+    whRay.ray.origin.setFromMatrixPosition(ctrl.matrixWorld);
+    whRay.ray.direction.set(0, 0, -1).transformDirection(ctrl.matrixWorld);
+    if (whRay.ray.intersectsSphere(whTarget)) whTrigger();
+  });
+}
+let whDown = null;
+renderer.domElement.addEventListener('pointerdown', e => { whDown = [e.clientX, e.clientY]; });
+renderer.domElement.addEventListener('pointerup', e => {
+  if (!whDown || Math.hypot(e.clientX - whDown[0], e.clientY - whDown[1]) > 6) return;
+  const m = new THREE.Vector2(e.clientX / innerWidth * 2 - 1, -e.clientY / innerHeight * 2 + 1);
+  whRay.setFromCamera(m, camera);
+  if (whRay.ray.intersectsSphere(whTarget)) whTrigger();
+});
+
+// ==================================================================
+// Distorsión periférica de la escena (lente + remolino + flujo), como en
+// las imágenes anteriores. Se hace en los vértices, en el espacio de cada
+// ojo: sin pasadas extra de pantalla, estable en estéreo. El centro (±clear°)
+// no se toca; desde full° la distorsión es total.
+// ==================================================================
+const WARP = +(params.get('warp') || 1);
+const PW = {
+  uPwTime: G.uTime,
+  uPwClear: { value: Math.cos(FILT.clear * Math.PI / 180) },
+  uPwFull: { value: Math.cos(FILT.full * Math.PI / 180) },
+  uPwAmt: { value: 0 }
+};
+const PW_GLSL = /* glsl */`
+uniform float uPwTime; uniform float uPwClear; uniform float uPwFull; uniform float uPwAmt;
+vec4 periWarp(vec4 v) {
+  if (uPwAmt < 0.001) return v;
+  float r = length(v.xyz);
+  if (r < 1e-4) return v;
+  vec3 d = v.xyz / r;
+  float c = -d.z;
+  float k = pow(1.0 - smoothstep(uPwFull, uPwClear, c), 0.7) * uPwAmt;   // sube antes y llega más fuerte
+  if (k < 0.001) return v;
+  float a = acos(clamp(c, -1.0, 1.0));
+  float phi = atan(d.y, d.x);
+  float t = uPwTime;
+  float n1 = sin(phi * 3.0 + t * 0.35 + a * 4.0) * 0.5 + sin(phi * 5.0 - t * 0.27 + a * 7.0) * 0.3 + sin(r * 0.7 + t * 0.5 + phi * 2.0) * 0.2;
+  float n2 = sin(phi * 2.0 - t * 0.22 + a * 6.0 + 1.7) * 0.6 + sin(phi * 7.0 + t * 0.4 + r * 0.5) * 0.4;
+  a += k * (0.27 + 0.16 * n1) * a * (1.0 - smoothstep(0.6, 2.0, a));   // lente: la periferia se estira hacia afuera y respira (sin pliegues)
+  a += k * 0.09 * sin(phi * 4.0 + t * 0.6 + r * 0.8) * (1.0 - smoothstep(1.0, 1.8, a));   // ondas: la materia se ondula
+  phi += k * (0.45 + 0.45 * n2 + 0.24 * sin(a * 5.0 - t * 0.5)) * (1.0 - smoothstep(1.2, 2.0, a));   // remolino con anillos                                    // remolino alrededor del eje de la mirada
+  float rr = r * (1.0 + k * 0.05 * n2);                             // flujo: la profundidad ondula
+  return vec4(vec3(sin(a) * cos(phi), sin(a) * sin(phi), -cos(a)) * rr, v.w);
+}
+`;
+const PW_RE = /gl_Position\s*=\s*projectionMatrix\s*\*\s*([^;]+);/g;
+const pwDone = new Set(), pwSkip = new Set();
+function pwPatch(m) {
+  if (!m || pwDone.has(m) || pwSkip.has(m)) return;
+  pwDone.add(m);
+  if (m.isShaderMaterial) {
+    if (!PW_RE.test(m.vertexShader)) return; PW_RE.lastIndex = 0;
+    m.vertexShader = PW_GLSL + m.vertexShader.replace(PW_RE, 'gl_Position = projectionMatrix * periWarp($1);');
+    Object.assign(m.uniforms, PW);
+  } else {
+    m.onBeforeCompile = (sh) => {
+      Object.assign(sh.uniforms, PW);
+      sh.vertexShader = PW_GLSL + sh.vertexShader
+        .replace('#include <project_vertex>', THREE.ShaderChunk.project_vertex)
+        .replace(PW_RE, 'gl_Position = projectionMatrix * periWarp($1);');
+    };
+    m.customProgramCacheKey = () => 'periwarp';
+  }
+  m.needsUpdate = true;
+}
+function pwScan() {
+  scene.traverse(o => { if (!o.material) return; (Array.isArray(o.material) ? o.material : [o.material]).forEach(pwPatch); });
+}
+pwSkip.add(filt.material); pwSkip.add(fadeMat);
+pwScan();
+let pwScanT = 0;
+function pwUpdate(dt) {
+  PW.uPwAmt.value = filtU.uAmt.value / Math.max(FILT.amt, 1e-3) * WARP;
+  pwScanT += dt; if (pwScanT > 2) { pwScanT = 0; pwScan(); }   // atrapa lo que carga tarde (la malla del río)
+}
+
+// ==================================================================
+// Sonido: cada ventana emite su propio ambiente filtrado
+// ==================================================================
+let audioStarted = false;
+function startAudio() {
+  if (audioStarted || STILL) return; audioStarted = true;
+  try {
+    const listener = new THREE.AudioListener(); camera.add(listener);
+    const ctx = listener.context, len = ctx.sampleRate * 6;
+    const buf = ctx.createBuffer(1, len, ctx.sampleRate), d = buf.getChannelData(0);
+    let last = 0;
+    for (let i = 0; i < len; i++) { last = (last + 0.02 * (Math.random() * 2 - 1)) / 1.02; d[i] = last * 3.2 + (Math.random() * 2 - 1) * 0.03; }
+    portals.forEach(({ P, cfg }) => {
+      const s = new THREE.PositionalAudio(listener);
+      s.setBuffer(buf); s.setLoop(true); s.setRefDistance(2); s.setVolume(cfg.sound.vol);
+      const f = ctx.createBiquadFilter(); f.type = cfg.sound.type; f.frequency.value = cfg.sound.f; s.setFilter(f);
+      s.position.set(0, 1.4, -0.6); P.add(s);
+      s.offset = Math.random() * 5; s.play();
+    });
+  } catch (e) { console.warn('Audio no disponible', e); }
+}
+window.addEventListener('pointerdown', startAudio);
+
+// ==================================================================
+// Controles
+// ==================================================================
+let yaw = SPAWN_YAW, pitch = 0, dragging = false, lx = 0, ly = 0;
+const keys = {};
+renderer.domElement.addEventListener('pointerdown', e => { dragging = true; lx = e.clientX; ly = e.clientY; });
+window.addEventListener('pointerup', () => dragging = false);
+window.addEventListener('pointermove', e => {
+  if (!dragging || renderer.xr.isPresenting) return;
+  yaw -= (e.clientX - lx) * 0.004; pitch -= (e.clientY - ly) * 0.004;
+  pitch = Math.max(-1.3, Math.min(1.3, pitch)); lx = e.clientX; ly = e.clientY;
+});
+window.addEventListener('keydown', e => keys[e.code] = true);
+window.addEventListener('keyup', e => keys[e.code] = false);
+window.addEventListener('resize', () => {
+  camera.aspect = window.innerWidth / window.innerHeight; camera.updateProjectionMatrix();
+  renderer.setSize(window.innerWidth, window.innerHeight);
+});
+
+let snapReady = true, growStart = 0;
+const clock = new THREE.Clock();
+renderer.xr.addEventListener('sessionstart', () => {
+  startAudio();
+  const s = renderer.xr.getSession();
+  if (s && s.updateTargetFrameRate) s.updateTargetFrameRate(72).catch(() => {});
+  rig.position.copy(SPAWN); rig.rotation.set(0, SPAWN_YAW, 0);
+  growStart = clock.elapsedTime;
+});
+renderer.xr.addEventListener('sessionend', () => { camera.position.set(0, 1.6, 0); rig.rotation.set(0, 0, 0); yaw = SPAWN_YAW; });
+
+const tmpV = new THREE.Vector3(), fwd = new THREE.Vector3(), right = new THREE.Vector3();
+function locomotion(dt) {
+  if (renderer.xr.isPresenting) {
+    for (const src of renderer.xr.getSession().inputSources) {
+      const gp = src.gamepad; if (!gp || gp.axes.length < 4) continue;
+      const ax = gp.axes[2], ay = gp.axes[3];
+      if (src.handedness === 'left' && (Math.abs(ax) > 0.15 || Math.abs(ay) > 0.15)) {
+        camera.getWorldDirection(fwd); fwd.y = 0; fwd.normalize(); right.set(-fwd.z, 0, fwd.x);
+        rig.position.addScaledVector(fwd, -ay * 1.6 * dt).addScaledVector(right, ax * 1.6 * dt);
+      }
+      if (src.handedness === 'right') {
+        if (Math.abs(ax) > 0.7 && snapReady) {
+          snapReady = false; camera.getWorldPosition(tmpV);
+          const a = -Math.sign(ax) * Math.PI / 6;
+          rig.position.sub(tmpV).applyAxisAngle(THREE.Object3D.DEFAULT_UP, a).add(tmpV);
+          rig.rotation.y += a;
+        } else if (Math.abs(ax) < 0.3) snapReady = true;
+      }
+    }
+  } else {
+    camera.rotation.set(pitch, yaw, 0, 'YXZ');
+    const sp = 2.2 * dt;
+    fwd.set(-Math.sin(yaw), 0, -Math.cos(yaw)); right.set(-fwd.z, 0, fwd.x);
+    if (keys.KeyW || keys.ArrowUp) rig.position.addScaledVector(fwd, sp);
+    if (keys.KeyS || keys.ArrowDown) rig.position.addScaledVector(fwd, -sp);
+    if (keys.KeyA || keys.ArrowLeft) rig.position.addScaledVector(right, -sp);
+    if (keys.KeyD || keys.ArrowRight) rig.position.addScaledVector(right, sp);
+  }
+}
+function updateCam() {
+  camera.updateMatrixWorld(true);
+  camera.getWorldPosition(tmpV);
+  for (const p of portals) p.U.uCamLocal.value.copy(tmpV).applyMatrix4(p.inv);
+  if (typeof filtUpdate === 'function') filtUpdate(STILL ? 1 : 1 / 72);
+  if (typeof pwUpdate === 'function') pwUpdate(1 / 72);
+}
+
+// Regulador de rendimiento en el visor
+let ema = 1 / 72, slowT = 0, fastT = 0, density = 1;
+function governor(dt) {
+  if (!renderer.xr.isPresenting) return;
+  ema = ema * 0.95 + dt * 0.05;
+  if (ema > 1 / 64) { slowT += dt; fastT = 0; } else if (ema < 1 / 70) { fastT += dt; slowT = 0; }
+  let changed = false;
+  if (slowT > 1.0 && density > 0.35) { density *= 0.85; slowT = 0; changed = true; }
+  if (fastT > 5.0 && density < 1) { density = Math.min(1, density * 1.06); fastT = 0; changed = true; }
+  if (changed) for (const m of grassMeshes) m.geometry.instanceCount = Math.floor(m.geometry.userData.max * density);
+}
+
+const tufts = grassMeshes.reduce((s, m) => s + m.geometry.userData.max, 0);
+document.getElementById('tier').textContent = `Perfil: ${tierName} (${isQuest2 ? 'Quest 2' : isQuest ? 'Quest' : 'escritorio'}) · ${tufts.toLocaleString('es')} matas en las 4 ventanas`;
+const fpsEl = document.getElementById('fps');
+let frames = 0, acc = 0;
+function frame() {
+  const dt = Math.min(clock.getDelta(), 0.1);
+  G.uTime.value = clock.elapsedTime;
+  G.uGrow.value = Math.min(1, (clock.elapsedTime - growStart) / 9);
+  locomotion(dt); whUpdate(dt, clock.elapsedTime); updateCam(); governor(dt);
+  renderer.render(scene, camera);
+  frames++; acc += dt;
+  if (acc > 0.5) { fpsEl.textContent = `${Math.round(frames / acc)} fps`; frames = 0; acc = 0; }
+}
+
+if (STILL) {
+  // Render bajo demanda para previsualizaciones
+  window.renderAt = async (x, y, z, yw, pt, t, fov = 70) => {
+    rig.position.set(x, 0, z); camera.position.set(0, y, 0);
+    camera.rotation.set(pt, yw, 0, 'YXZ'); camera.fov = fov;
+    camera.aspect = window.innerWidth / window.innerHeight; camera.updateProjectionMatrix();
+    G.uTime.value = t; G.uGrow.value = 1; updateCam();
+    renderer.setScissorTest(false); renderer.setViewport(0, 0, window.innerWidth, window.innerHeight);
+    for (let k = 0; k < 6; k++) { renderer.render(scene, camera); await new Promise(r => setTimeout(r, 200)); } // Spark ordena en un worker
+    renderer.render(scene, camera);
+    return renderer.info.render;
+  };
+  // Panorámica cilíndrica: muchas franjas estrechas pegadas en un solo lienzo
+  window.renderPano = async (x, y, z, centerYaw, spanDeg, slices, t) => {
+    const W = window.innerWidth, Hh = window.innerHeight, sw = W / slices;
+    const sliceH = (spanDeg / slices) * Math.PI / 180;
+    camera.aspect = sw / Hh;
+    camera.fov = 2 * Math.atan(Math.tan(sliceH / 2) / camera.aspect) * 180 / Math.PI;
+    camera.updateProjectionMatrix();
+    rig.position.set(x, 0, z); camera.position.set(0, y, 0);
+    G.uTime.value = t; G.uGrow.value = 1;
+    renderer.setScissorTest(true);
+    renderer.autoClear = false; renderer.clear();
+    for (let i = 0; i < slices; i++) {
+      const yw = centerYaw + (spanDeg / 2 - (i + 0.5) * spanDeg / slices) * Math.PI / 180;
+      camera.rotation.set(0, yw, 0, 'YXZ'); updateCam();
+      renderer.setViewport(i * sw, 0, sw, Hh); renderer.setScissor(i * sw, 0, sw, Hh);
+      for (let k = 0; k < 3; k++) {
+        renderer.clear(true, true, true);
+        renderer.render(scene, camera);
+        await new Promise(r => setTimeout(r, 120));
+      }
+    }
+    renderer.autoClear = true; renderer.setScissorTest(false);
+    return renderer.domElement.toDataURL('image/png');
+  };
+  window.ready = true;
+} else {
+  renderer.setAnimationLoop(frame);
+}
+</script>
+</body>
+</html>
