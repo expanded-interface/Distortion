@@ -3,8 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
-<title>Umbral · Cuatro ventanas · el velo</title>
-<meta name="claude:search" content="Prueba WebXR para Meta Quest: empieza en negro con el texto encuentra las 4 esferas; luego emerge un velo de gradiente líquido en blanco y negro con grano de película y líneas de tiempo que se pierden hacia arriba y abajo. Cada esfera encontrada abre una de cuatro ventanas (prado, bosque, río, duna) una sola vez: si se aparta la atención, se cierra para siempre. Al ver las cuatro, todo se funde a negro y queda un agujero blanco, un disco de luz que gira y del que cae una cortina, para volver al inicio.">
+<title>Umbral · islas de puntos · el velo</title>
+<meta name="claude:search" content="Prueba WebXR para Meta Quest: empieza en negro con el texto encuentra las 4 esferas; un velo de gradiente líquido en blanco y negro con grano y líneas de tiempo cubre el espacio. Cada esfera flota junto a una escena (incendio, ritual alrededor del fuego, río, vacas en un campo con niebla) convertida en una isla de nube de puntos, como un escaneo en gaussian splatting; mirarla la revela una sola vez. Al ver las cuatro, todo se funde a negro y queda un agujero blanco para volver al inicio.">
 <link rel="icon" href="data:,">
 <style>
   html, body { margin: 0; height: 100%; background: #000; overflow: hidden; font-family: system-ui, -apple-system, sans-serif; }
@@ -550,99 +550,162 @@ function buildPortal(cfg, index) {
 // ==================================================================
 // Las cuatro escenas
 // ==================================================================
+// ==================================================================
+// Escenas 2,5D: una foto o un vídeo convertido en malla con relieve
+// (profundidad estimada), recortada por la ventana. fx: 1 fuego · 2 ritual · 3 campo
+// ==================================================================
+const VR_PERRO = [0.2282, 0.0483, 0.7718, 0.8688];
+function scene25(c, o) {
+  // suelo interior del color de la escena, bajo la imagen
+  if (o.floor) c.ground(40, 4.5, BACK, 30, 6, () => -0.05, o.floor[0], o.floor[1], 0.4);
+  const tex0 = new THREE.TextureLoader().load(o.tex); tex0.colorSpace = THREE.NoColorSpace; tex0.anisotropy = 4;
+  const m = mat(c.U, {
+    side: THREE.DoubleSide,
+    vertexShader: `varying vec2 vUv; varying vec3 vLocal; varying vec3 vWorld;
+      void main(){ vUv = uv; vLocal = position; vec4 w = modelMatrix * vec4(position,1.0); vWorld = w.xyz; gl_Position = projectionMatrix * viewMatrix * w; }`,
+    fragmentShader: `uniform sampler2D uMap; uniform float uFx; uniform sampler2D uVid; uniform vec4 uRect; uniform float uHasVid; varying vec2 vUv; varying vec3 vLocal; varying vec3 vWorld;
+      float h21(vec2 p){ return fract(sin(dot(p, vec2(12.9898, 78.233))) * 43758.5453); }
+      void main(){
+        vec2 uv = vUv;
+        vec3 b0 = texture2D(uMap, uv).rgb;
+        float hot = smoothstep(0.30, 0.70, b0.r - b0.b) * smoothstep(0.45, 0.9, b0.r);
+        if (uFx > 0.5 && uFx < 2.5) {                                    // el aire tiembla sobre las llamas
+          uv.x += hot * 0.0022 * sin(uv.y * 170.0 - uTime * 7.0);
+          uv.y += hot * 0.0014 * sin(uv.x * 130.0 + uTime * 5.3);
+        }
+        vec3 col = texture2D(uMap, uv).rgb;
+        if (uHasVid > 0.5) {                                             // el vídeo dentro del encuadre original; fuera, su prolongación
+          vec2 q = (uv - uRect.xy) / (uRect.zw - uRect.xy);
+          float inR = smoothstep(0.0, 0.025, q.x) * smoothstep(1.0, 0.975, q.x) * smoothstep(0.0, 0.02, q.y) * smoothstep(1.0, 0.98, q.y);
+          if (inR > 0.0) col = mix(col, texture2D(uVid, clamp(q, 0.0, 1.0)).rgb, inR);
+        }
+        if (uFx > 0.5 && uFx < 2.5) {                                    // las llamas respiran y parpadean
+          float fl = 0.84 + 0.16 * sin(uTime * 8.3 + uv.y * 31.0) * sin(uTime * 12.7 + uv.x * 23.0) + 0.08 * sin(uTime * 2.1);
+          col *= mix(1.0, fl * 1.15, hot);
+          col += vec3(0.05, 0.018, 0.0) * hot * (0.5 + 0.5 * sin(uTime * 3.1));
+        }
+        if (uFx > 1.5 && uFx < 2.5) {                                    // estrellas que titilan
+          float l = dot(col, vec3(0.3, 0.59, 0.11));
+          float star = smoothstep(0.22, 0.55, l) * smoothstep(0.5, 0.62, vUv.y) * (1.0 - hot);
+          float hs = h21(floor(vUv * vec2(520.0, 780.0)));
+          col *= 1.0 + star * 0.9 * sin(uTime * (1.2 + 3.5 * hs) + hs * 50.0);
+        }
+        float edge = smoothstep(1.0, 0.93, vUv.y) * smoothstep(0.0, 0.05, vUv.x) * smoothstep(1.0, 0.95, vUv.x);
+        if (h21(gl_FragCoord.xy) > edge) discard;                      // bordes que se disuelven en la bruma
+        gl_FragColor = vec4(dualFog(col, vLocal, vWorld), 1.0);
+      }`
+  }, { uMap: { value: tex0 }, uFx: { value: o.fx }, uVid: { value: tex0 }, uRect: { value: new THREE.Vector4(...(o.vidRect || [0, 0, 1, 1])) }, uHasVid: { value: 0 } });
+  m.userData.noWarp = true;                                            // el relieve no se deforma (se rasga)
+  if (o.video) {                                                      // el vídeo corre sobre la malla
+    const v = document.createElement('video');
+    Object.assign(v, { src: o.video, muted: true, loop: true, playsInline: true, crossOrigin: 'anonymous', preload: 'auto' });
+    v.setAttribute('playsinline', ''); v.setAttribute('muted', '');
+    const vt = new THREE.VideoTexture(v); vt.colorSpace = THREE.NoColorSpace;
+    const go = () => v.play().then(() => { m.uniforms.uVid.value = vt; m.uniforms.uHasVid.value = 1; }).catch(() => {});
+    if (!STILL) { go(); window.addEventListener('pointerdown', go, { once: true }); renderer.xr.addEventListener('sessionstart', go); }
+  }
+  import(o.mesh).then(mod => {
+    const { w, h, data } = mod.default;
+    const bin = atob(data), bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    const f = new Float32Array(bytes.buffer), n = w * h;
+    const pos = new Float32Array(n * 3), uv = new Float32Array(n * 2), dist = new Float32Array(n);
+    for (let i = 0; i < n; i++) {
+      pos[i * 3] = f[i * 6]; pos[i * 3 + 1] = f[i * 6 + 1]; pos[i * 3 + 2] = f[i * 6 + 2];
+      uv[i * 2] = f[i * 6 + 3]; uv[i * 2 + 1] = f[i * 6 + 4]; dist[i] = f[i * 6 + 5];
+    }
+    const idx = [];
+    for (let y = 0; y < h - 1; y++) for (let x = 0; x < w - 1; x++) {
+      const a = y * w + x, b = a + 1, cc = a + w, d = cc + 1;
+      const lo = Math.min(dist[a], dist[b], dist[cc], dist[d]), hi = Math.max(dist[a], dist[b], dist[cc], dist[d]);
+      // solo se abren los saltos grandes; detrás queda el telón con la misma imagen
+      if (!(1 / lo - 1 / hi > 0.02 && hi / lo > 1.35)) idx.push(a, cc, b, b, cc, d);
+    }
+    const g = new THREE.BufferGeometry();
+    g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+    g.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
+    g.setIndex(new THREE.BufferAttribute(new Uint32Array(idx), 1));
+    g.computeBoundingSphere();
+    c.inside(new THREE.Mesh(g, m));
+    // telón: la misma imagen proyectada lejos desde el punto de vista de la foto (rellena las aberturas)
+    {
+      const st = 4, cw = Math.floor((w - 1) / st) + 1, ch = Math.floor((h - 1) / st) + 1;
+      const cam = new THREE.Vector3(0, 1.6, mod.default.camZ), Dp = 95;
+      const pp = new Float32Array(cw * ch * 3), pu = new Float32Array(cw * ch * 2), pi = [];
+      const rad = 2;                                                   // el telón va a la profundidad del fondo local (máximo cercano)
+      for (let y = 0; y < ch; y++) for (let x = 0; x < cw; x++) {
+        const k = (y * st) * w + x * st, j = y * cw + x;
+        let far = 0;
+        for (let yy = Math.max(0, y * st - rad * st); yy <= Math.min(h - 1, y * st + rad * st); yy += 2)
+          for (let xx = Math.max(0, x * st - rad * st); xx <= Math.min(w - 1, x * st + rad * st); xx += 2) far = Math.max(far, dist[yy * w + xx]);
+        const D2 = Math.min(Dp, far * 1.03);
+        const dx = pos[k * 3] - cam.x, dy = pos[k * 3 + 1] - cam.y, dz = pos[k * 3 + 2] - cam.z, L = Math.hypot(dx, dy, dz) || 1;
+        pp[j * 3] = cam.x + dx / L * D2; pp[j * 3 + 1] = cam.y + dy / L * D2; pp[j * 3 + 2] = cam.z + dz / L * D2;
+        pu[j * 2] = uv[k * 2]; pu[j * 2 + 1] = uv[k * 2 + 1];
+      }
+      for (let y = 0; y < ch - 1; y++) for (let x = 0; x < cw - 1; x++) { const a = y * cw + x; pi.push(a, a + cw, a + 1, a + 1, a + cw, a + cw + 1); }
+      const pg2 = new THREE.BufferGeometry();
+      pg2.setAttribute('position', new THREE.BufferAttribute(pp, 3)); pg2.setAttribute('uv', new THREE.BufferAttribute(pu, 2));
+      pg2.setIndex(pi); pg2.computeBoundingSphere();
+      c.inside(new THREE.Mesh(pg2, m), 195);
+    }
+    // chispas y brasas que suben desde el fuego de la propia imagen
+    const hot = mod.default.hot;
+    if (hot && o.sparks) {
+      const N = Math.round(o.sparks * K), P = new Float32Array(N * 3), S = new Float32Array(N);
+      for (let i = 0; i < N; i++) { const p = hot[Math.floor(rnd() * hot.length)]; P.set(p, i * 3); S[i] = rnd(); }
+      const pg = new THREE.BufferGeometry();
+      pg.setAttribute('position', new THREE.BufferAttribute(P, 3)); pg.setAttribute('aS', new THREE.BufferAttribute(S, 1));
+      pg.computeBoundingSphere(); pg.boundingSphere.radius += o.rise + 4;
+      const sm = mat(c.U, {
+        transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
+        vertexShader: `attribute float aS; uniform float uRise; varying float vA;
+          void main(){ vec3 p = position; float u = fract(uTime * (0.05 + 0.08 * aS) + aS * 7.0);
+            p.y += u * uRise * (0.6 + 0.8 * aS);
+            p.x += sin(uTime * (0.7 + aS) + aS * 40.0) * 0.5 * u + u * u * 1.2 * (aS - 0.5);
+            p.z += cos(uTime * (0.5 + aS) + aS * 20.0) * 0.4 * u;
+            vA = (1.0 - u) * smoothstep(0.0, 0.08, u) * (0.6 + 0.4 * sin(uTime * 17.0 + aS * 60.0));
+            vec4 mv = modelViewMatrix * vec4(p, 1.0); gl_PointSize = clamp(28.0 / -mv.z, 1.0, 4.0); gl_Position = projectionMatrix * mv; }`,
+        fragmentShader: `varying float vA; void main(){ float r = length(gl_PointCoord - 0.5) * 2.0; if (r > 1.0) discard;
+          gl_FragColor = vec4(vec3(1.0, 0.62, 0.25) * vA * (1.0 - r) * 1.6, 1.0); }`
+      }, { uRise: { value: o.rise } });
+      c.inside(new THREE.Points(pg, sm), 230);
+    }
+    window['ready_' + o.key] = true;
+  }).catch(e => console.warn('No se pudo cargar', o.mesh, e));
+}
+
 const SCENES = [
-  // ---------- 1. Marea verde (ref. 1): prado en niebla blanca, hierba que inunda el suelo
+  // ---------- 1. Incendio: el bosque en llamas, en relieve; brasas que suben y salen por la ventana
   {
-    name: 'Marea verde',
-    inFog: [0.80, 0.84, 0.82], inDens: 0.052, zenith: [0.70, 0.75, 0.74],
-    light: [0.86, 0.93, 0.86], inLight: [0.95, 1.0, 0.95], sun: [0.2, 1, -0.4, 0], cone: [4.5, 0.035],
-    sound: { type: 'lowpass', f: 520, vol: 0.9 },
+    name: 'Incendio (2,5D)',
+    inFog: [0.62, 0.26, 0.07], inDens: 0.022, zenith: [0.85, 0.45, 0.12],
+    light: [1.0, 0.56, 0.22], inLight: [1.05, 0.7, 0.4], sun: [0.1, 0.6, -1, 0.25], sunCol: [1.0, 0.6, 0.25], cone: [5.0, 0.05],
+    sound: { type: 'highpass', f: 900, vol: 0.7 },
     build(c) {
-      const hgt = (x, z) => {
-        if (z > -2) return 0;
-        const k = smooth(-2, -25, z) * (1 + (-z) * 0.08);
-        return Math.max(0, 0.6 + 0.6 * Math.sin(x * 0.21 + 1.1) * Math.cos(z * 0.17) + 0.4 * Math.sin(x * 0.07 - z * 0.11)) * k;
-      };
-      c.ground(70, 70, BACK, 60, 60, hgt, [0.07, 0.11, 0.06], [0.24, 0.33, 0.19], 0.25);
-      const look = { root: [0.02, 0.04, 0.018], tip: [0.25, 0.39, 0.16], tip2: [0.42, 0.52, 0.30], bend: 0.3 };
-      const inner = [];
-      while (inner.length < 3600 * K) {
-        const x = (rnd() * 2 - 1) * 9, z = BACK - rnd() * 14;
-        const wedge = HW + (-z) * 0.5 + 1.5;
-        if (rnd() > 1 - smooth(wedge, wedge + 3, Math.abs(x))) continue;
-        inner.push({ a: [x, hgt(x, z), z, rnd() * 6.283], b: [(0.65 + 0.45 * rnd()), 0.9 + rnd() * 0.6, rnd(), 1] });
-      }
-      c.grass(GEO.tuft, inner, look, true);
-      const spill = (x, z) => {
-        const w = HW * 1.1 + z * 0.6 + n2(x * 0.5, z * 0.5) * 0.4;
-        return Math.max(0, (1 - smooth(w * 0.55, w, Math.abs(x))) * (1 - smooth(1.8, 4.8, z + n2(x * 0.3 + 4, z * 0.3))));
-      };
-      const outer = [];
-      while (outer.length < 5200 * K) {
-        const x = (rnd() * 2 - 1) * 5, z = -0.25 + rnd() * 5.6, f = spill(x, z);
-        if (rnd() > f) continue;
-        const clump = 0.55 + 0.45 * (0.5 + 0.5 * n2(x * 1.3 + 2.1, z * 1.1 - 0.7));
-        outer.push({ a: [x, 0, z, rnd() * 6.283], b: [(0.15 + 0.7 * Math.pow(f, 0.8)) * clump * (0.75 + 0.5 * rnd()), 0.8 + rnd() * 0.6, rnd(), f] });
-      }
-      c.grass(GEO.tuft, outer, look, false);
-      c.fog(Math.round(12 * K), () => [[(rnd() * 2 - 1) * 6, 0.6 + rnd() * 2.5, -3 - rnd() * 17, 4 + rnd() * 4], [rnd(), 0, 0, 0.32]], true);
-      c.fog(Math.round(10 * K), () => [[(rnd() * 2 - 1) * 1.1, 0.25 + rnd() * 0.35, 0, 1.5 + rnd()], [rnd(), 0.03 + rnd() * 0.015, 1, 0.2]], false, [-0.2, 4.2]);
+      scene25(c, { key: 'incendio', mesh: './incendio_mesh.js', tex: './incendio_tex.jpg', fx: 1, sparks: 900, rise: 9, floor: [[0.12, 0.03, 0.01], [0.45, 0.14, 0.03]] });
+      // humo bajo y brasas que escapan al espacio oscuro
+      c.fog(Math.round(8 * K), () => [[(rnd() * 2 - 1) * 1.0, 0.2 + rnd() * 0.6, 0, 1.6 + rnd()], [rnd(), 0.03 + rnd() * 0.02, 1, 0.22]], false, [-0.2, 4.0], 0.3);
+      c.motes(Math.round(260 * K), () => [(rnd() * 2 - 1) * 1.3, 0.1 + rnd() * 1.2, rnd()], `
+        float u = fract(p.z + uTime * (0.05 + aS * 0.07));
+        p = vec3(p.x * (1.0 + u * 1.2) + sin(uTime + aS * 30.0) * 0.2, p.y + u * 2.2, -0.3 + u * 4.2);`, 2.6);
+      // ceniza encendida en el umbral
+      const ash = (x, z) => 0.01 * Math.max(0, 1 - smooth(0.8, 2.4, Math.abs(x) + z * 0.4)) * (1 - smooth(0.5, 2.6, z));
+      c.ground(5, 2.8, BACK + 2.8, 40, 24, ash, [0.05, 0.02, 0.01], [0.32, 0.1, 0.03], 0.6, false);
     }
   },
-  // ---------- 2. Bosque de umbral (ref. 2): coníferas a contraluz, parche de suelo y ramas que salen
+  // ---------- 2. Ritual: el círculo alrededor del fuego bajo las estrellas; chispas que suben
   {
-    name: 'Bosque de umbral',
-    inFog: [0.84, 0.80, 0.52], inDens: 0.065, zenith: [0.60, 0.62, 0.42],
-    light: [1.0, 0.90, 0.58], inLight: [1.15, 1.08, 0.78], sun: [0.1, 0.18, -1, 0.55], sunCol: [1.0, 0.92, 0.6], cone: [3.5, 0.05],
-    sound: { type: 'bandpass', f: 1400, vol: 0.5 },
+    name: 'Ritual (2,5D)',
+    inFog: [0.05, 0.06, 0.09], inDens: 0.012, zenith: [0.03, 0.04, 0.09],
+    light: [1.0, 0.64, 0.32], inLight: [0.9, 0.7, 0.5], sun: [0, 0.2, -1, 0.05], sunCol: [1.0, 0.6, 0.3], cone: [3.5, 0.03],
+    sound: { type: 'lowpass', f: 380, vol: 0.8 },
     build(c) {
-      const hgt = (x, z) => z > -1 ? 0 : smooth(-1, -10, z) * (0.35 * Math.sin(x * 0.4) * Math.cos(z * 0.3) + 0.3 + (-z) * 0.03);
-      c.ground(70, 70, BACK, 50, 50, hgt, [0.05, 0.07, 0.03], [0.17, 0.2, 0.09], 0.4);
-      const moss = { root: [0.03, 0.05, 0.02], tip: [0.30, 0.42, 0.12], tip2: [0.44, 0.50, 0.18], bend: 0.12, flowers: true };
-      const fernLook = { root: [0.04, 0.08, 0.03], tip: [0.22, 0.42, 0.10], tip2: [0.40, 0.58, 0.16], bend: 0.06 };
-      const inner = [], innerF = [], trees = [];
-      while (inner.length < 2400 * K) {
-        const x = (rnd() * 2 - 1) * 8, z = BACK - rnd() * 12;
-        if (Math.abs(x) > HW + (-z) * 0.55 + 2) continue;
-        inner.push({ a: [x, hgt(x, z), z, rnd() * 6.283], b: [0.15 + 0.25 * rnd(), 1 + rnd(), rnd(), 1] });
-      }
-      while (innerF.length < 450 * K) {
-        const x = (rnd() * 2 - 1) * 8, z = BACK - 0.3 - rnd() * 12;
-        if (Math.abs(x) > HW + (-z) * 0.55 + 2) continue;
-        innerF.push({ a: [x, hgt(x, z), z, rnd() * 6.283], b: [0.8 + 0.7 * rnd(), 0.9 + 0.8 * rnd(), rnd(), 1] });
-      }
-      while (trees.length < 90) {
-        const z = -6.5 - rnd() * 40, x = (rnd() * 2 - 1) * (3.5 + (-z) * 0.75);
-        trees.push({ a: [x, hgt(x, z) - 0.1, z, rnd() * 6.283], b: [7 + rnd() * 9, 1.1 + rnd() * 0.5, rnd(), 0] });
-      }
-      c.grass(GEO.tuft, inner, moss, true);
-      c.grass(GEO.fern, innerF, fernLook, true);
-      c.props(GEO.tree, trees, true);
-      // Árbol puente: crece detrás del canto izquierdo y sus ramas salen al exterior
-      const bridge = [{ a: [-2.05, 0, -0.85, 0.4], b: [5.6, 1.2, 0.5, 0] }];
-      c.props(GEO.tree, bridge, true);
-      c.props(GEO.tree, bridge, false, BACK);
-      // Desborde: parche elíptico de suelo con flores, helechos y piedras
-      const patch = (x, z) => Math.max(0, 1 - smooth(0.55, 1.0, Math.hypot(x / 1.75, (z - 0.75) / 1.6) + 0.12 * n2(x * 2, z * 2)));
-      const outer = [], outerF = [], stones = [];
-      while (outer.length < 1700 * K) {
-        const x = (rnd() * 2 - 1) * 2.3, z = -0.25 + rnd() * 3, f = patch(x, z);
-        if (rnd() > f) continue;
-        outer.push({ a: [x, 0, z, rnd() * 6.283], b: [(0.1 + 0.25 * f) * (0.7 + 0.6 * rnd()), 1 + rnd(), rnd(), f] });
-      }
-      while (outerF.length < 40 * K) {
-        const x = -1.9 + rnd() * 1.4 + (rnd() < 0.3 ? 2.6 : 0), z = -0.2 + rnd() * 1.2;
-        outerF.push({ a: [x, 0, z, rnd() * 6.283], b: [0.9 + 0.6 * rnd(), 1.0 + 0.7 * rnd(), rnd(), 0.8] });
-      }
-      [[0.5, 0.6, 0.55], [-0.7, 1.4, 0.4], [1.1, 0.3, 0.32], [0.1, 1.9, 0.25], [-1.25, 0.25, 0.45]].forEach(([x, z, s]) =>
-        stones.push({ a: [x, 0, z, rnd() * 6.283], b: [s, 1, rnd(), 0] }));
-      c.grass(GEO.tuft, outer, moss, false);
-      c.grass(GEO.fern, outerF, fernLook, false);
-      c.props(GEO.stone, stones, false);
-      c.fog(Math.round(10 * K), () => [[(rnd() * 2 - 1) * 7, 1 + rnd() * 4, -4 - rnd() * 20, 5 + rnd() * 5], [rnd(), 0, 0, 0.28]], true);
-      c.motes(Math.round(220 * K), () => [(rnd() * 2 - 1) * 1.8, 0.3 + rnd() * 3.0, rnd() * 4], `
-        p.z = mod(p.z + uTime * (0.04 + aS * 0.04), 4.0) - 0.2;
-        p.x += sin(uTime * 0.3 + aS * 30.0) * 0.25; p.y += sin(uTime * 0.21 + aS * 17.0) * 0.2;`, 1.6);
+      scene25(c, { key: 'ritual', mesh: './ritual_mesh.js', tex: './ritual_tex.jpg', fx: 2, sparks: 420, rise: 7, floor: [[0.015, 0.012, 0.01], [0.07, 0.05, 0.035]] });
+      c.fog(Math.round(7 * K), () => [[(rnd() * 2 - 1) * 1.0, 0.15 + rnd() * 0.4, 0, 1.6 + rnd()], [rnd(), 0.02 + rnd() * 0.01, 1, 0.14]], false, [-0.2, 3.6], 0.25);
+      c.motes(Math.round(90 * K), () => [(rnd() * 2 - 1) * 0.9, 0.2 + rnd() * 1.4, rnd()], `
+        float u = fract(p.z + uTime * (0.03 + aS * 0.04));
+        p = vec3(p.x + sin(uTime * 0.7 + aS * 20.0) * 0.3 * u, p.y + u * 1.6, -0.3 + u * 3.0);`, 1.8);
     }
   },
   // ---------- 3. Río: fragmento de vídeo convertido en splats 2,5D + desborde de agua procedural
@@ -753,43 +816,175 @@ const SCENES = [
       c.fog(Math.round(10 * K), () => [[(rnd() * 2 - 1) * 1.0, 0.12 + rnd() * 0.2, 0, 1.6 + rnd()], [rnd(), 0.022 + rnd() * 0.012, 1, 0.2]], false, [-0.2, 5.2], 0.18);
     }
   },
-  // ---------- 4. Duna que cae: desierto con viento; la arena cae del umbral (interior 40 cm más alto)
+  // ---------- 4. Animales en el campo: el vídeo de las vacas en la niebla, en relieve; el pasto sale por la ventana
   {
-    name: 'Duna que cae',
-    inFog: [0.88, 0.74, 0.54], inDens: 0.04, zenith: [0.72, 0.62, 0.50],
-    light: [1.0, 0.80, 0.55], inLight: [1.05, 0.92, 0.75], sun: [0.8, 0.35, -0.5, 0.35], sunCol: [1.0, 0.85, 0.6], cone: [4.0, 0.04],
-    sound: { type: 'highpass', f: 1800, vol: 0.45 },
+    name: 'Animales en el campo (vídeo 2,5D)',
+    inFog: [0.60, 0.64, 0.63], inDens: 0.03, zenith: [0.62, 0.66, 0.68],
+    light: [0.82, 0.9, 0.82], inLight: [0.95, 1.0, 0.95], sun: [0.2, 1, -0.4, 0], cone: [4.5, 0.035],
+    sound: { type: 'lowpass', f: 520, vol: 0.9 },
     build(c) {
-      const dunes = (x, z) => {
-        if (z > -1.2) return 0.4;
-        const k = smooth(-1.2, -10, z) * (1 + (-z) * 0.05);
-        const d = Math.pow(Math.abs(Math.sin(x * 0.16 + z * 0.06 + 0.6 * Math.sin(z * 0.11))), 0.7) * 2.2 + 0.8 * Math.sin(x * 0.05 - z * 0.04);
-        return 0.4 + Math.max(0, d) * k;
+      const dog = params.get('animal') === 'perro';                    // ?animal=perro: el perro en el trigal
+      scene25(c, dog ? { key: 'vacas', mesh: './perro_mesh.js', tex: './perro_tex.jpg', video: './perro.mp4', vidRect: VR_PERRO, fx: 3, floor: [[0.05, 0.09, 0.04], [0.16, 0.25, 0.11]] } : { key: 'vacas', mesh: './vacas_mesh.js', tex: './vacas_tex.jpg', video: './vacas.mp4', vidRect: [0.2277, 0.0482, 0.7723, 0.8692], fx: 3, floor: [[0.05, 0.09, 0.04], [0.16, 0.25, 0.11]] });
+      const look = { root: [0.02, 0.04, 0.018], tip: [0.2, 0.32, 0.13], tip2: [0.34, 0.44, 0.22], bend: 0.3 };
+      const spill = (x, z) => {
+        const w = HW * 1.1 + z * 0.6 + n2(x * 0.5, z * 0.5) * 0.4;
+        return Math.max(0, (1 - smooth(w * 0.55, w, Math.abs(x))) * (1 - smooth(1.6, 4.4, z + n2(x * 0.3 + 4, z * 0.3))));
       };
-      c.ground(80, 70, BACK, 80, 70, dunes, [0.50, 0.37, 0.24], [0.82, 0.67, 0.47], 0.12);
-      // Abanico de arena exterior: empieza a 40 cm en el umbral y se derrama hasta el suelo
-      const pile = (x, z) => {
-        const zz = z - BACK, along = Math.pow(Math.max(0, 1 - zz / 3.4), 1.4);
-        const w = 1.15 + zz * 0.35;
-        return 0.4 * along * (1 - smooth(w, w + 0.9 + zz * 0.4, Math.abs(x))) + 0.012 * Math.sin(x * 9 + z * 4) * along;
-      };
-      c.ground(7, 3.8, BACK + 3.8, 70, 38, pile, [0.42, 0.31, 0.2], [0.75, 0.6, 0.42], 1.2, false);
-      c.fog(Math.round(10 * K), () => [[(rnd() * 2 - 1) * 9, 0.5 + rnd() * 3, -3 - rnd() * 20, 6 + rnd() * 5], [rnd(), 0, 0, 0.3]], true);
-      c.fog(Math.round(9 * K), () => [[(rnd() * 2 - 1) * 1.0, 0.3 + rnd() * 0.5, 0, 1.4 + rnd()], [rnd(), 0.04 + rnd() * 0.02, 1, 0.18]], false, [-0.2, 4.0], 0.3);
-      // Granos: unos se deslizan por el abanico, otros vuelan desde el borde
-      c.motes(Math.round(700 * K), (i) => [(rnd() * 2 - 1) * 1.1, i % 3 === 0 ? 1 : 0, rnd()], `
-        float u = fract(p.z + uTime * (0.08 + aS * 0.1));
-        if (p.y > 0.5) {
-          p = vec3(p.x * (1.0 + u * 1.5), 0.45 + aS * 1.2 - u * u * 0.9, -0.3 + u * 4.5);
-        } else {
-          float zz = u * 3.4; float along = pow(max(0.0, 1.0 - zz / 3.4), 1.4);
-          float xx = p.x * (1.0 + u * 0.6);
-          p = vec3(xx, 0.4 * along + 0.02, -0.3 + zz);
-        }`, 2.2);
+      const outer = [];
+      while (outer.length < 4200 * K) {
+        const x = (rnd() * 2 - 1) * 5, z = -0.25 + rnd() * 5.2, f = spill(x, z);
+        if (rnd() > f) continue;
+        outer.push({ a: [x, 0, z, rnd() * 6.283], b: [(0.15 + 0.6 * Math.pow(f, 0.8)) * (0.75 + 0.5 * rnd()), 0.8 + rnd() * 0.6, rnd(), f] });
+      }
+      c.grass(GEO.tuft, outer, look, false);
+      c.fog(Math.round(10 * K), () => [[(rnd() * 2 - 1) * 1.1, 0.25 + rnd() * 0.35, 0, 1.5 + rnd()], [rnd(), 0.03 + rnd() * 0.015, 1, 0.22]], false, [-0.2, 4.2]);
     }
   }
+
 ];
-SCENES.forEach((cfg, i) => buildPortal(cfg, i));
+// ==================================================================
+// ISLAS DE PUNTOS: cada mundo es una nube de puntos densa sobre negro,
+// como un escaneo en gaussian splatting (relieve 2,5D comprimido en ~2,5 m),
+// con su suelo de puntos que se ralea en un contorno irregular.
+// ==================================================================
+const IS = 2.4, IHB = 2.6;
+const ISLANDS = [
+  { key: 'incendio', tex: './incendio_tex.jpg', mesh: './incendio_mesh.js', fx: 1, rect: [0.2281, 0.049, 0.7719, 0.869], V: 3.3, yc: 1.7, gain: 1.0,
+    light: [1.0, 0.56, 0.22], sound: { type: 'highpass', f: 900, vol: 0.7 } },
+  { key: 'ritual', tex: './ritual_tex.jpg', mesh: './ritual_mesh.js', fx: 2, rect: [0.2282, 0.049, 0.7718, 0.8692], V: 2.6, yc: 1.55, gain: 2.7,
+    light: [1.0, 0.64, 0.32], sound: { type: 'lowpass', f: 380, vol: 0.8 } },
+  { key: 'rio', tex: './rio_tex.jpg', mesh: './rio_mesh.js', fx: 0, rect: [0, 0, 1, 1], V: 3.0, yc: 1.6, gain: 1.0,
+    light: [0.80, 0.92, 0.70], sound: { type: 'lowpass', f: 700, vol: 1.0 } },
+  { key: 'vacas', tex: './vacas_tex.jpg', mesh: './vacas_mesh.js', fx: 3, rect: [0.2277, 0.0482, 0.7723, 0.8692], V: 3.0, yc: 1.9, gain: 1.45,
+    video: './vacas.mp4', light: [0.82, 0.9, 0.82], sound: { type: 'lowpass', f: 520, vol: 0.9 } },
+];
+const ISL_GLSL = /* glsl */`
+uniform float uTime; uniform float uFx; uniform float uGain; uniform sampler2D uMap; uniform sampler2D uVid; uniform vec4 uRect; uniform float uHasVid;
+vec3 islColor(vec2 uv0){
+  vec2 uv = uv0; vec3 b0 = texture2D(uMap, uv).rgb;
+  float hot = smoothstep(0.30, 0.70, b0.r - b0.b) * smoothstep(0.45, 0.9, b0.r);
+  if (uFx > 0.5 && uFx < 2.5) { uv.x += hot * 0.0022 * sin(uv.y * 170.0 - uTime * 7.0); uv.y += hot * 0.0014 * sin(uv.x * 130.0 + uTime * 5.3); }
+  vec3 col = texture2D(uMap, uv).rgb;
+  if (uHasVid > 0.5) {                                   // el vídeo corre dentro de su encuadre original
+    vec2 q = (uv - uRect.xy) / (uRect.zw - uRect.xy);
+    float inR = step(0.0, q.x) * step(q.x, 1.0) * step(0.0, q.y) * step(q.y, 1.0);
+    col = mix(col, texture2D(uVid, clamp(q, 0.0, 1.0)).rgb, inR);
+  }
+  if (uFx > 0.5 && uFx < 2.5) { float fl = 0.84 + 0.16 * sin(uTime * 8.3 + uv.y * 31.0) * sin(uTime * 12.7 + uv.x * 23.0); col *= mix(1.0, fl * 1.15, hot); }
+  return col * uGain;
+}`;
+const islands = [];
+const ihsh = (k) => { const x = Math.sin(k * 12.9898 + 78.233) * 43758.5453; return x - Math.floor(x); };
+function buildIsland(o, i) {
+  const a = ANGLES[i];
+  const P = new THREE.Group(); P.position.set(R * Math.sin(a), 0, -R * Math.cos(a)); P.rotation.y = -a; scene.add(P); P.updateMatrixWorld(true);
+  const inv = new THREE.Matrix4().copy(P.matrixWorld).invert();
+  // ancla para el suelo y el sonido (los mismos lugares de las antiguas ventanas)
+  portals.push({ P, U: { uCamLocal: { value: new THREE.Vector3() } }, inv, cfg: o });
+  const isl = { P, o, ready: false, U: null };
+  islands.push(isl);
+  const tex = new THREE.TextureLoader().load(o.tex); tex.colorSpace = THREE.NoColorSpace; tex.anisotropy = 4;
+  const U = { uMap: { value: tex }, uTime: G.uTime, uFx: { value: o.fx }, uGain: { value: o.gain }, uPx: { value: 1000 },
+    uVid: { value: tex }, uRect: { value: new THREE.Vector4(...o.rect) }, uHasVid: { value: 0 } };
+  isl.U = U;
+  if (o.video) {
+    const v = document.createElement('video');
+    Object.assign(v, { src: o.video, muted: true, loop: true, playsInline: true, crossOrigin: 'anonymous', preload: 'auto' });
+    v.setAttribute('playsinline', ''); v.setAttribute('muted', '');
+    const vt = new THREE.VideoTexture(v); vt.colorSpace = THREE.NoColorSpace;
+    const go = () => v.play().then(() => { U.uVid.value = vt; U.uHasVid.value = 1; }).catch(() => {});
+    if (!STILL) { go(); window.addEventListener('pointerdown', go, { once: true }); renderer.xr.addEventListener('sessionstart', go); }
+  }
+  const mat = new THREE.ShaderMaterial({
+    uniforms: U,
+    vertexShader: ISL_GLSL + /* glsl */`attribute float aR; uniform float uPx; varying vec3 vC; varying float vS;
+      void main(){
+        vec3 c = islColor(uv);
+        float l = dot(c, vec3(0.3, 0.59, 0.11));
+        float sp = step(0.86, aR) * (0.6 + 0.4 * sin(uTime * (1.0 + 3.0 * aR) + aR * 60.0));   // destellos de pincelada
+        vC = c * (1.05 + 0.4 * aR) + vec3(0.9, 0.85, 0.75) * sp * (0.2 + 0.55 * l);
+        vS = smoothstep(0.015, 0.06, l + sp * 0.2);           // lo casi negro no se dibuja
+        vec4 mv = modelViewMatrix * vec4(position, 1.0);
+        gl_PointSize = clamp((0.0085 + 0.006 * aR) * uPx / -mv.z, 1.6, 9.0);
+        gl_Position = projectionMatrix * mv; }`,
+    fragmentShader: /* glsl */`varying vec3 vC; varying float vS;
+      void main(){ vec2 c = gl_PointCoord - 0.5; float r = dot(c, c) * 4.0; if (r > 1.0 || vS < 0.5) discard;
+        gl_FragColor = vec4(vC * (1.0 - 0.35 * r), 1.0); }`
+  });
+  mat.userData.noWarp = true;
+  import(o.mesh).then(mod => {
+    const { w, h, data, camZ } = mod.default;
+    const bin = atob(data), bytes = new Uint8Array(bin.length);
+    for (let k = 0; k < bin.length; k++) bytes[k] = bin.charCodeAt(k);
+    const f = new Float32Array(bytes.buffer), n = w * h;
+    const cam = new THREE.Vector3(0, 1.6, camZ), camV = new THREE.Vector3(0, o.yc, IS / 2 + o.V);
+    let dmin = 1e9, dmax = 0;
+    for (let k = 0; k < n; k++) { dmin = Math.min(dmin, f[k * 6 + 5]); dmax = Math.max(dmax, f[k * 6 + 5]); }
+    const pos = new Float32Array(n * 3), uv = new Float32Array(n * 2), dist = new Float32Array(n), v = new THREE.Vector3();
+    for (let k = 0; k < n; k++) {                                  // profundidad comprimida (log): el mundo cabe en la pieza
+      v.set(f[k * 6], f[k * 6 + 1], f[k * 6 + 2]).sub(cam).normalize();
+      const d = f[k * 6 + 5]; dist[k] = d;
+      const dd = o.V + IS * 1.05 * Math.log(d / dmin) / Math.log(dmax / dmin);
+      pos[k * 3] = camV.x + v.x * dd; pos[k * 3 + 1] = camV.y + v.y * dd; pos[k * 3 + 2] = camV.z + v.z * dd;
+      uv[k * 2] = f[k * 6 + 3]; uv[k * 2 + 1] = f[k * 6 + 4];
+    }
+    const edge = new Float32Array(n);
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+      const k = y * w + x; let lo = dist[k], hi = dist[k];
+      for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+        const xx = x + dx, yy = y + dy; if (xx < 0 || yy < 0 || xx >= w || yy >= h) continue;
+        const dk = dist[yy * w + xx]; lo = Math.min(lo, dk); hi = Math.max(hi, dk);
+      }
+      edge[k] = Math.min(1, Math.max(0, (hi / lo - 1.04) * 2.2));
+    }
+    const Pp = [], UV = [], Rr = [];
+    const add = (px, py, pz, u, vv, k) => {                         // isla: la densidad cae hacia un contorno irregular
+      const ang = Math.atan2(pz, px), rr = Math.hypot(px / (IS * 0.62), pz / (IS * 0.62)) + 0.12 * Math.sin(ang * 5 + 1.3) + 0.07 * Math.sin(ang * 11 + 4.1);
+      const keep = (1 - Math.min(1, Math.max(0, (rr - 0.72) / 0.45))) * (1 - Math.min(1, Math.max(0, (py - IHB * 1.05) / 0.6)));
+      if (ihsh(k * 1.7) > keep) return;
+      Pp.push(px, py, pz); UV.push(u, vv); Rr.push(ihsh(k * 3.1));
+    };
+    const per = tierName === 'low' ? 1 : 2;                         // Quest 2: la mitad de puntos
+    for (let y = 0; y < h - 1; y++) for (let x = 0; x < w - 1; x++) {
+      const A = y * w + x, B = A + 1, C = A + w, D = C + 1;
+      const flat = Math.max(edge[A], edge[B], edge[C], edge[D]) < 0.4;
+      for (let j = 0; j < per; j++) {
+        const kk = A * 2 + j;
+        let sx = ihsh(kk * 1.91), sy = ihsh(kk * 2.73);
+        if (!flat) { sx = Math.round(sx); sy = Math.round(sy); }
+        const wa = (1 - sx) * (1 - sy), wb = sx * (1 - sy), wc = (1 - sx) * sy, wd = sx * sy;
+        const L = (arr, c, m) => arr[A * m + c] * wa + arr[B * m + c] * wb + arr[C * m + c] * wc + arr[D * m + c] * wd;
+        add(L(pos, 0, 3), L(pos, 1, 3), L(pos, 2, 3), L(uv, 0, 2), L(uv, 1, 2), kk);
+      }
+    }
+    // suelo de puntos bajo la pieza, con los colores del suelo de la imagen
+    const r0 = o.rect, nF = tierName === 'low' ? 9000 : 16000;
+    for (let k = 0; k < nF; k++) {
+      const an = ihsh(k * 1.3) * 6.283, rr = Math.sqrt(ihsh(k * 2.7));
+      const r = IS * 0.78 * rr * (1 + 0.12 * Math.sin(an * 5 + 1.3) + 0.07 * Math.sin(an * 11 + 4.1));
+      if (rr > 0.7 && ihsh(k * 6.1) > 1 - (rr - 0.7) / 0.3 * 0.85) continue;
+      Pp.push(Math.cos(an) * r, 0.005 + ihsh(k * 5.1) * 0.025, Math.sin(an) * r);
+      UV.push(r0[0] + (r0[2] - r0[0]) * ihsh(k * 3.3), r0[1] + (r0[3] - r0[1]) * 0.12 * ihsh(k * 4.4)); Rr.push(ihsh(k * 8.8));
+    }
+    const g = new THREE.BufferGeometry();
+    g.setAttribute('position', new THREE.Float32BufferAttribute(Pp, 3)); g.setAttribute('uv', new THREE.Float32BufferAttribute(UV, 2));
+    g.setAttribute('aR', new THREE.Float32BufferAttribute(Rr, 1));
+    g.computeBoundingSphere();
+    const pts = new THREE.Points(g, mat); P.add(pts);
+    isl.points = pts; isl.ready = true; window['ready_' + o.key] = true;
+  }).catch(e => console.warn('No se pudo cargar', o.mesh, e));
+}
+ISLANDS.forEach((o, i) => buildIsland(o, i));
+function islandsUpdate() {
+  const px = renderer.xr.isPresenting ? 1500 : renderer.domElement.height;
+  for (let i = 0; i < islands.length; i++) {
+    const isl = islands[i]; if (!isl.U) continue;
+    isl.U.uPx.value = px;
+    // solo se dibuja la isla que el velo deja ver (en Quest nunca hay más de una a la vez)
+    isl.P.visible = (typeof VEIL_ON === 'undefined' || !VEIL_ON) || VEIL.rev[i] > 0.001;
+  }
+}
+
 
 // ==================================================================
 // Suelo común: casi negro, recibe los charcos de luz de las cuatro ventanas
@@ -1144,7 +1339,7 @@ function pwPatch(m) {
   m.needsUpdate = true;
 }
 function pwScan() {
-  if (portals[2]) portals[2].P.traverse(o => { if (o.material) (Array.isArray(o.material) ? o.material : [o.material]).forEach(m => pwSkip.add(m)); });   // el Río (malla 2,5D) no se deforma
+  if (false && portals[2]) portals[2].P.traverse(o => { if (o.material) (Array.isArray(o.material) ? o.material : [o.material]).forEach(m => pwSkip.add(m)); });   // el Río (malla 2,5D) no se deforma
   scene.traverse(o => { if (!o.material) return; (Array.isArray(o.material) ? o.material : [o.material]).forEach(pwPatch); });
 }
 pwSkip.add(filt.material); pwSkip.add(fadeMat);
@@ -1274,7 +1469,7 @@ const VEIL = { rev: [0, 0, 0, 0], found: [false, false, false, false], all: 0, d
   state: [0, 0, 0, 0], spent: [false, false, false, false], away: [0, 0, 0, 0], seen: [0, 0, 0, 0], age: [0, 0, 0, 0], fadeS: [1, 1, 1, 1], final: 0 };
 const veilU = {
   uNoise: filtU.uNoise, uTime: G.uTime, uHead: filtU.uHead,
-  uWin: { value: ANGLES.map(a => new THREE.Vector3(R * Math.sin(a), 1.8, -R * Math.cos(a))) },
+  uWin: { value: ANGLES.map(a => new THREE.Vector3(R * Math.sin(a), 1.3, -R * Math.cos(a))) },
   uRev: { value: new THREE.Vector4() }, uAll: { value: 0 }, uVeil: { value: VEIL_ON ? 1 : 0 }, uAgit: { value: 1 },
   uDark: { value: VP.dark }, uGam: { value: VP.gamma }, uFlow: { value: VP.flow }, uLineK: { value: VP.lines }, uCon: { value: VP.con }, uWarp: { value: VP.warp }, uFreq: { value: VP.freq }, uBlack: { value: 1 }
 };
@@ -1424,7 +1619,8 @@ for (const [az, rr] of [[0.35, 11], [2.2, 14], [-2.4, 12]]) {
 
 // --- las 4 esferas: una por ventana, desplazadas para que haya que buscarlas en 360° ---
 // repartidas por todo el espacio (acimut°, distancia, altura); cada una revela la ventana más cercana a su dirección
-const SPH = [[300, 5.0, 2.6], [30, 9.5, 0.9], [125, 7.0, 3.3], [215, 11.0, 1.5]];
+// cada esfera flota muy cerca de su escena: delante de la isla, a un costado (acimut°, distancia, altura)
+const SPH = [[-90 + 9, 6.2, 2.1], [0 - 10, 6.3, 1.8], [90 + 10, 6.1, 2.3], [180 - 9, 6.2, 1.7]];
 const sphMat = new THREE.ShaderMaterial({
   uniforms: { uGlow: { value: 1 } }, transparent: true, depthTest: false, depthWrite: false,
   vertexShader: /* glsl */`varying vec3 vN; varying vec3 vV; void main(){ vN = normalize(normalMatrix * normal); vec4 v = modelViewMatrix * vec4(position, 1.0); vV = normalize(-v.xyz); gl_Position = projectionMatrix * v; }`,
@@ -1642,6 +1838,7 @@ function updateCam() {
   if (typeof pwUpdate === 'function') pwUpdate(1 / 72);
   if (STILL && typeof colUpdate === 'function') colUpdate(1 / 72, G.uTime.value);
   if (STILL && typeof veilUpdate === 'function') veilUpdate(1 / 72, G.uTime.value);
+  if (typeof islandsUpdate === 'function') islandsUpdate();
 }
 
 // Regulador de rendimiento en el visor
@@ -1664,7 +1861,7 @@ function frame() {
   const dt = Math.min(clock.getDelta(), 0.1);
   G.uTime.value = clock.elapsedTime;
   G.uGrow.value = Math.min(1, (clock.elapsedTime - growStart) / 9);
-  locomotion(dt); whUpdate(dt, clock.elapsedTime); updateCam(); colUpdate(dt, clock.elapsedTime); veilUpdate(dt, clock.elapsedTime); governor(dt);
+  locomotion(dt); whUpdate(dt, clock.elapsedTime); updateCam(); colUpdate(dt, clock.elapsedTime); veilUpdate(dt, clock.elapsedTime); islandsUpdate(); governor(dt);
   renderer.render(scene, camera);
   frames++; acc += dt;
   if (acc > 0.5) { fpsEl.textContent = `${Math.round(frames / acc)} fps`; frames = 0; acc = 0; }
