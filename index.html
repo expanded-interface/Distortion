@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
 <title>Umbral · Cuatro ventanas · filtración periférica</title>
-<meta name="claude:search" content="Prueba WebXR para Meta Quest: cuatro ventanas luminosas repartidas en círculo, en 360°, dentro de un espacio oscuro; cada una abre a un mundo (prado, bosque, río, duna). Al centro flota un agujero blanco con el rótulo volver al inicio. Lo que miras queda nítido; en la visión periférica la escena se curva, gira y fluye como una lente líquida, y se filtran fragmentos de los otros mundos.">
+<meta name="claude:search" content="Prueba WebXR para Meta Quest: cuatro ventanas luminosas repartidas en 360° en un espacio oscuro, cada una abre a un mundo (prado, bosque, río, duna), con un agujero blanco al centro para volver al inicio. Mientras te mueves, el espacio es una superposición de versiones: ventanas fantasma en otras posiciones, épocas y estados, con la periferia curvada y filtrada. Si te detienes a mirar, todo colapsa poco a poco en una sola ventana nítida, como una decoherencia por atención.">
 <link rel="icon" href="data:,">
 <style>
   html, body { margin: 0; height: 100%; background: #000; overflow: hidden; font-family: system-ui, -apple-system, sans-serif; }
@@ -30,7 +30,8 @@
   Escritorio: arrastra para mirar · WASD o flechas para moverte<br>
   Quest: joystick izquierdo para avanzar · derecho para girar 30°<br>
   Distorsión + filtración periférica: botón A (Quest) o tecla F para activarlas y desactivarlas y comparar los fps<br>
-  <span id="fps" class="q"></span>
+  Muévete o recorre con la vista: todo ocurre a la vez. Detente a mirar algo (≈3 s): colapsa en una sola ventana<br>
+  <span id="col" class="q"></span> · <span id="fps" class="q"></span>
 </div>
 <script type="module">
 import * as THREE from 'three';
@@ -822,7 +823,7 @@ SCENES.forEach((cfg, i) => buildPortal(cfg, i));
 // ==================================================================
 const FILT_ON0 = params.get('filt') !== '0';
 const LEAK = params.get('leak') !== '0';           // ?leak=0: solo la distorsión, sin filtración
-const FILT = { clear: +(params.get('clear') || 10), full: +(params.get('full') || 30), amt: +(params.get('amt') || 1) };
+const FILT = { clear: +(params.get('clear') || 3), full: +(params.get('full') || 25), amt: +(params.get('amt') || 1) };
 function makeNoiseTex(size = 128) {
   // 4 campos de ruido independientes (RGBA), periódicos en u para cerrar el giro de 360°
   const data = new Uint8Array(size * size * 4);
@@ -856,7 +857,9 @@ const filtU = {
   uAtlas: { value: filtAtlas }, uNoise: { value: makeNoiseTex() }, uTime: G.uTime,
   uHead: { value: new THREE.Vector3(0, 1.6, 0) },
   uCosClear: { value: Math.cos(FILT.clear * Math.PI / 180) }, uCosFull: { value: Math.cos(FILT.full * Math.PI / 180) },
-  uAmt: { value: FILT_ON0 ? FILT.amt : 0 }, uMute: { value: new THREE.Vector4() }
+  uAmt: { value: FILT_ON0 ? FILT.amt : 0 }, uMute: { value: new THREE.Vector4() },
+  uClearRad: { value: 0.2 }, uRing: { value: 0 },
+  uTint: { value: [0, 1, 2, 3].map(() => new THREE.Color(1, 1, 1)) }, uSat: { value: new THREE.Vector4(1, 1, 1, 1) }
 };
 const filt = new THREE.Mesh(new THREE.SphereGeometry(20, 40, 20), new THREE.ShaderMaterial({
   uniforms: filtU, side: THREE.BackSide, transparent: true, depthTest: false, depthWrite: false,
@@ -864,12 +867,15 @@ const filt = new THREE.Mesh(new THREE.SphereGeometry(20, 40, 20), new THREE.Shad
     void main(){ vec4 w = modelMatrix * vec4(position, 1.0); vDir = w.xyz - uHead; vec4 v = viewMatrix * w; vView = v.xyz; gl_Position = projectionMatrix * v; }`,
   fragmentShader: /* glsl */`uniform sampler2D uAtlas; uniform sampler2D uNoise; uniform float uTime;
     uniform float uCosClear; uniform float uCosFull; uniform float uAmt; uniform vec4 uMute;
+    uniform float uClearRad; uniform float uRing; uniform vec3 uTint[4]; uniform vec4 uSat;
     varying vec3 vView; varying vec3 vDir;
     void main(){
       // excentricidad respecto al centro de la vista de cada ojo (sin retraso: usa la pose actual)
       float c = -normalize(vView).z;
       float k = (1.0 - smoothstep(uCosFull, uCosClear, c)) * uAmt;
-      if (k < 0.003) discard;
+      // anillo de luz donde el bosque está colapsando (borde de la zona nítida)
+      float ring = exp(-pow((acos(clamp(c, -1.0, 1.0)) - uClearRad) / 0.09, 2.0)) * uRing * (0.6 + 0.4 * sin(atan(vView.y, vView.x) * 3.0 + uTime * 0.7));
+      if (k < 0.003) { if (ring < 0.004) discard; gl_FragColor = vec4(vec3(0.85, 0.92, 0.88), ring * 0.06); return; }
       // dirección en el mundo: lo filtrado queda anclado al mundo, no a la cabeza
       vec3 d = normalize(vDir);
       float yaw = atan(d.x, -d.z), pit = asin(clamp(d.y, -1.0, 1.0));
@@ -892,8 +898,15 @@ const filt = new THREE.Mesh(new THREE.SphereGeometry(20, 40, 20), new THREE.Shad
       vec3 col = textureGrad(uAtlas, vec2((idx + 0.015) * 0.25, 0.0) + cuv, dFdx(cuv), dFdy(cuv)).rgb;
       float rim = best * (1.0 - best) * 4.0;          // borde luminoso donde el presente se rasga
       col += col * rim * 0.45;
+      // cada filtración viene de otra época (tinte y saturación de su línea de tiempo)
+      vec3 tnt = uTint[0]; float sat = uSat.x;
+      if (idx > 0.5) { tnt = uTint[1]; sat = uSat.y; }
+      if (idx > 1.5) { tnt = uTint[2]; sat = uSat.z; }
+      if (idx > 2.5) { tnt = uTint[3]; sat = uSat.w; }
+      col = mix(vec3(dot(col, vec3(0.3, 0.59, 0.11))), col, sat) * tnt;
       float a = mix(shade, 0.92 * k, best);
-      gl_FragColor = vec4(col * (best * 0.92 * k / max(a, 1e-3)), a);
+      a = max(a, ring * 0.06);
+      gl_FragColor = vec4(col * (best * 0.92 * k / max(a, 1e-3)) + vec3(0.85, 0.92, 0.88) * ring * 0.06 / max(a, 1e-3), a);
     }`
 }));
 filt.frustumCulled = false; filt.renderOrder = 10000;
@@ -1080,6 +1093,112 @@ function pwUpdate(dt) {
 }
 
 // ==================================================================
+// Superposición y colapso (decoherencia por atención)
+// Mientras te mueves o recorres con la vista, el espacio es una
+// superposición de configuraciones, estados y líneas de tiempo. Si te
+// detienes a mirar algo fijo, todo colapsa poco a poco en una sola ventana.
+// ==================================================================
+const COL = { c: 0, still: 0, w: 0, v: 0, prevF: new THREE.Vector3(0, 0, -1), prevP: new THREE.Vector3(), init: false,
+  clearMin: FILT.clear, width: FILT.full - FILT.clear };
+// líneas de tiempo: tinte (RGB) y saturación
+const TIMELINES = [
+  [[1.0, 1.0, 1.0], 1.0],     // presente
+  [[1.32, 0.82, 0.52], 0.9],  // atardecer
+  [[0.48, 0.62, 1.12], 0.45], // noche
+  [[1.1, 0.93, 0.68], 0.3],   // sequía
+  [[1.04, 1.22, 0.9], 1.15],  // floración
+  [[0.96, 1.02, 1.12], 0.22], // invierno
+];
+function timelineAt(x, outC) {        // x continuo: se funde de una época a la siguiente
+  const i = Math.floor(x) % TIMELINES.length, j = (i + 1) % TIMELINES.length, f = smooth(0.6, 1, x - Math.floor(x));
+  const a = TIMELINES[i], b = TIMELINES[j];
+  outC.setRGB(a[0][0] + (b[0][0] - a[0][0]) * f, a[0][1] + (b[0][1] - a[0][1]) * f, a[0][2] + (b[0][2] - a[0][2]) * f);
+  return a[1] + (b[1] - a[1]) * f;
+}
+// Fantasmas: copias livianas de las ventanas (imagen fija del atlas) en otras
+// posiciones, tamaños y orientaciones, cada una en otra época.
+const ghostGeo = new THREE.PlaneGeometry(2 * HW, H, 8, 12); ghostGeo.translate(0, H / 2, 0);
+const ghosts = [];
+const NGHOST = tierName === 'low' ? 8 : 12;
+for (let g = 0; g < NGHOST; g++) {
+  const i = g % 4, near = g < 4;
+  const U = {
+    uAtlas: { value: filtAtlas }, uNoise: filtU.uNoise, uTime: G.uTime,
+    uTile: { value: (g < 8) ? i : (i + 1 + (g % 3)) % 4 }, uOp: { value: 0 },
+    uGrade: { value: new THREE.Color(1, 1, 1) }, uSat: { value: 1 }, uSeed: { value: rnd() }
+  };
+  const m = new THREE.Mesh(ghostGeo, new THREE.ShaderMaterial({
+    uniforms: U, transparent: true, depthWrite: false, depthTest: true, side: THREE.DoubleSide, blending: THREE.AdditiveBlending,
+    vertexShader: /* glsl */`varying vec2 vUv; void main(){ vUv = uv; vec4 w = modelMatrix * vec4(position, 1.0); gl_Position = projectionMatrix * viewMatrix * w; }`,
+    fragmentShader: /* glsl */`uniform sampler2D uAtlas; uniform sampler2D uNoise; uniform float uTime; uniform float uTile;
+      uniform float uOp; uniform vec3 uGrade; uniform float uSat; uniform float uSeed; varying vec2 vUv;
+      void main(){
+        vec3 col = texture2D(uAtlas, vec2((uTile + 0.015 + vUv.x * 0.97) * 0.25, 0.03 + vUv.y * 0.94)).rgb;
+        float l = dot(col, vec3(0.3, 0.59, 0.11));
+        col = mix(vec3(l), col, uSat) * uGrade;
+        // borde del marco: una línea de luz que delata la ventana
+        float e = min(min(vUv.x, 1.0 - vUv.x) * 2.2, min(vUv.y, 1.0 - vUv.y) * 3.6);
+        float line = smoothstep(0.035, 0.0, e);
+        // aparece por manchas que respiran
+        float n = texture2D(uNoise, vUv * vec2(0.35, 0.6) + vec2(uSeed, uTime * 0.015)).g;
+        float patchA = smoothstep(0.25, 0.7, n);
+        float fade = smoothstep(0.0, 0.1, min(vUv.x, 1.0 - vUv.x)) * smoothstep(0.0, 0.07, min(vUv.y, 1.0 - vUv.y));
+        float a = uOp * max(patchA * fade * 0.9, line * 0.7);
+        gl_FragColor = vec4((col + line * uGrade * 0.35) * a, 1.0);
+      }`
+  }));
+  m.renderOrder = 9000; m.frustumCulled = false; m.visible = false;
+  const s = (k) => (rnd() * 2 - 1) * k;
+  const cfg = {
+    i, U, mesh: m,
+    ang: near ? s(0.16) + Math.sign(s(1) || 1) * 0.05 : (rnd() < 0.5 ? -1 : 1) * (0.2 + rnd() * 0.3),
+    r: R * (near ? 0.85 + rnd() * 0.25 : 0.7 + rnd() * 0.5), yaw: s(near ? 0.35 : 0.7),
+    sc: near ? 0.85 + rnd() * 0.3 : 0.65 + rnd() * 0.6, y: rnd() * (near ? 0.25 : 0.8),
+    ph: rnd() * 6.28, sp: 0.08 + rnd() * 0.12, tl: rnd() * 6
+  };
+  ghosts.push(cfg); scene.add(m);
+}
+pwScan();   // los fantasmas también se curvan con la distorsión periférica
+const colF = new THREE.Vector3(), colP = new THREE.Vector3(), tlTmp = new THREE.Color();
+function colUpdate(dt, t) {
+  camera.getWorldDirection(colF); camera.getWorldPosition(colP);
+  if (!COL.init) { COL.prevF.copy(colF); COL.prevP.copy(colP); COL.init = true; }
+  const w = colF.angleTo(COL.prevF) / Math.max(dt, 1e-3), v = colP.distanceTo(COL.prevP) / Math.max(dt, 1e-3);
+  COL.prevF.copy(colF); COL.prevP.copy(colP);
+  COL.w += (w - COL.w) * Math.min(1, dt * 8); COL.v += (v - COL.v) * Math.min(1, dt * 8);
+  const moving = COL.w > 0.2 || COL.v > 0.3;                 // > ~11°/s de giro o > 0,3 m/s
+  COL.still = moving ? 0 : COL.still + dt;
+  if (!filtOn) COL.c = Math.min(1, COL.c + dt / 0.8);        // sin efecto: siempre colapsado
+  else if (COL.still > 0.7) COL.c = Math.min(1, COL.c + dt / 2.3);   // ~3 s hasta el colapso
+  else if (moving) COL.c = Math.max(0, COL.c - dt / 0.6);    // moverse lo deshace rápido
+  if (STILL && window.__c !== undefined) COL.c = window.__c;
+  colApply(t);
+}
+function colApply(t) {
+  const c = COL.c;
+  const clear = COL.clearMin + (52 - COL.clearMin) * Math.pow(c, 0.9);
+  const full = clear + COL.width - 4 * c;
+  const cc = Math.cos(clear * Math.PI / 180), cf = Math.cos(full * Math.PI / 180);
+  filtU.uCosClear.value = cc; filtU.uCosFull.value = cf; PW.uPwClear.value = cc; PW.uPwFull.value = cf;
+  filtU.uClearRad.value = clear * Math.PI / 180; filtU.uRing.value = 4 * c * (1 - c) * (filtOn ? 1 : 0);
+  // la filtración cambia de época con el tiempo, cada mundo a su ritmo
+  for (let i = 0; i < 4; i++) { filtU.uSat.value.setComponent(i, timelineAt(t / 9 + i * 1.7, tlTmp)); filtU.uTint.value[i].copy(tlTmp); }
+  const op = 0.62 * Math.pow(1 - c, 1.4) * Math.min(1, filtU.uAmt.value / Math.max(FILT.amt, 1e-3));
+  for (const gh of ghosts) {
+    const a = ANGLES[gh.i] + gh.ang + 0.07 * Math.sin(t * gh.sp + gh.ph);
+    const r = gh.r * (1 + 0.04 * Math.sin(t * gh.sp * 1.3 + gh.ph * 2));
+    gh.mesh.position.set(r * Math.sin(a), gh.y + 0.15 * Math.sin(t * gh.sp * 0.9 + gh.ph), -r * Math.cos(a));
+    gh.mesh.rotation.set(0, -a + gh.yaw + 0.12 * Math.sin(t * gh.sp * 0.7 + gh.ph), 0.04 * Math.sin(t * gh.sp + gh.ph * 3));
+    gh.mesh.scale.setScalar(gh.sc * (1 + 0.05 * Math.sin(t * gh.sp * 1.7 + gh.ph)));
+    gh.U.uSat.value = timelineAt(t / 11 + gh.tl, gh.U.uGrade.value);
+    gh.U.uOp.value = op * (0.75 + 0.25 * Math.sin(t * 0.6 + gh.ph));
+    gh.mesh.visible = op > 0.004;
+  }
+  if (colEl) colEl.textContent = c > 0.98 ? 'colapso: una sola ventana' : c < 0.02 ? 'superposición' : `colapsando ${Math.round(c * 100)}%`;
+}
+const colEl = document.getElementById('col');
+
+// ==================================================================
 // Sonido: cada ventana emite su propio ambiente filtrado
 // ==================================================================
 let audioStarted = false;
@@ -1167,6 +1286,7 @@ function updateCam() {
   for (const p of portals) p.U.uCamLocal.value.copy(tmpV).applyMatrix4(p.inv);
   if (typeof filtUpdate === 'function') filtUpdate(STILL ? 1 : 1 / 72);
   if (typeof pwUpdate === 'function') pwUpdate(1 / 72);
+  if (STILL && typeof colUpdate === 'function') colUpdate(1 / 72, G.uTime.value);
 }
 
 // Regulador de rendimiento en el visor
@@ -1189,7 +1309,7 @@ function frame() {
   const dt = Math.min(clock.getDelta(), 0.1);
   G.uTime.value = clock.elapsedTime;
   G.uGrow.value = Math.min(1, (clock.elapsedTime - growStart) / 9);
-  locomotion(dt); whUpdate(dt, clock.elapsedTime); updateCam(); governor(dt);
+  locomotion(dt); whUpdate(dt, clock.elapsedTime); updateCam(); colUpdate(dt, clock.elapsedTime); governor(dt);
   renderer.render(scene, camera);
   frames++; acc += dt;
   if (acc > 0.5) { fpsEl.textContent = `${Math.round(frames / acc)} fps`; frames = 0; acc = 0; }
